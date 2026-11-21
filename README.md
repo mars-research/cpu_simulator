@@ -31,6 +31,27 @@ An online version of uiCA is available at [uiCA.uops.info](https://uiCA.uops.inf
       git pull
       ./setup.sh
 
+### As a submodule of DRAMHiT (`tools/uiCA`), with the memory model (`-state`)
+
+Do not run `setup.sh` here: it ends with `git submodule deinit` and `rm -rf .git/modules/*`, and in a submodule
+checkout `.git` is a file pointing into the parent repository's git data. Run its steps by hand instead (from
+`tools/uiCA`; needs gcc, python3 with venv, wget):
+
+    git submodule update --init                     # XED-to-XML and mbuild
+    python3 -m venv .venv                           # also provides setuptools, which the XED build needs
+    .venv/bin/pip install unicorn                   # emulator behind -state (execstate.py)
+    cd XED-to-XML && ../.venv/bin/python ./mfile.py --opt=2 --no-encoder pymodule && cp xed.* .. && cd ..
+    wget https://www.uops.info/instructions.xml
+    .venv/bin/python ./convertXML.py instructions.xml && rm instructions.xml   # -> instrData/ (EMR, ...)
+
+This produces three ignored, machine-local artifacts:
+- `xed.cpython-<ver>-<arch>.so`: the XED decoder as a Python extension (`import xed` in uiCA). It only loads in
+  the Python version it was built with, so run uiCA with `.venv/bin/python`.
+- `instrData/`: the per-architecture instruction tables.
+- `.venv/`: Python with `unicorn`.
+
+Check: `cd tests/xmax && ../../.venv/bin/python compare.py` (Xeon Max ground truth, about 15 s).
+
 ### Windows
 
 * Prerequisites:
