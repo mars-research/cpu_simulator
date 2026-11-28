@@ -26,13 +26,14 @@ PEBS laws need '<pf>_lat_list' in the model output (dispatch -> FB grant (t0) / 
 prefetch reports 5 cycles), as written by design S's memsys.py.
 """
 import json, os, sys, argparse, collections, re
+_H = os.path.dirname(os.path.abspath(__file__))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ap = argparse.ArgumentParser(usage=__doc__)
 ap.add_argument('prefix', nargs='?')
 ap.add_argument('--add'); ap.add_argument('--nop'); ap.add_argument('--off')
-ap.add_argument('--gt', default='/opt/DRAMHiT/tools/uiCA/tests/xmax/ground_truth.json')
-ap.add_argument('--logs', default='/opt/DRAMHiT/tools/uiCA/tests/results/xmax/logs')
+ap.add_argument('--gt', default=os.path.join(_H, '../../../xmax/ground_truth.json'))
+ap.add_argument('--logs', default=os.path.join(_H, '../logs'))
 ap.add_argument('-v', action='store_true', help='print per-point tables')
 a = ap.parse_args()
 if not (a.prefix or a.add or a.nop or a.off):

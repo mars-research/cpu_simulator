@@ -97,6 +97,52 @@ for pad in (0, 16):
         'p_hwpf': b['l2_rqsts.hwpf_miss'] / b['sw_prefetch_access.t0'], 'swpf_hit': b['l2_rqsts.swpf_hit'] / b['sw_prefetch_access.t0'],
         'fb_full_periods': b['l1d_pend_miss.fb_full_periods'] / b['sw_prefetch_access.t0'], 'pebs': lat(f'pebs_smtoff_t0_p{pad}')}
 out['pebs_smton'] = {'t0': {0: lat('pebs_t0_p0'), 16: lat('pebs_t0_p16')}}
+# more PEBS: nop pad 16 (t0) and t1 (pad 32 was perturbed by another job: treat as weak)
+out['pebs_extra'] = {'nop_t0_p16': lat('pebs_nop_t0_p16'), 't1_p0': lat('pebs_t1_p0'), 't1_p32_weak': lat('pebs_t1_p32')}
+
+# Core-side facts at pad 0 (t0, add pad) and constants the model takes from documentation; see
+# ../results/xmax/MODEL_DESIGN.md section 1. Per line = per offcore_requests.data_rd (one per t0 at these pads).
+facts = {}
+v = perf('issue_t0_p0_1x1'); s = v['topdown.slots_p']                 # SMT on (sibling polling), no multiplexing
+facts['topdown_p0_smton'] = {'log': 'issue_t0_p0_1x1', 'slots_per_cycle': s / v['cycles'],
+    'backend_bound': v['topdown.backend_bound_slots'] / s, 'bad_spec': v['topdown.bad_spec_slots'] / s,
+    'retiring': v['uops_retired.slots'] / s, 'frontend_bound': v['idq_bubbles.core'] / s,
+    '_note': 'four categories from one run; they sum to ~1 with retired (not issued) uops'}
+c = perf('issC_t0_p0_1x1'); r = perf('rob_t0_p0_1x1')
+facts['stall_fracs_p0_smton'] = {'logs': ['issC_t0_p0_1x1', 'rob_t0_p0_1x1'],
+    'rs_empty': c['rs.empty'] / c['cycles'], 'no_retire_cycles': c['uops_retired.stalls'] / c['cycles'],
+    'issue_stall': r['issue_stall'] / r['cycles'], 'sb_stall': r['resource_stalls.sb'] / r['cycles'],
+    'fb_full': r['l1d_pend_miss.fb_full'] / r['cycles']}
+for k, tag in (('smton', 'smton_x_p0'), ('smtoff', 'smtoff_x_t0_p0_1x1'), ('smtoff_p16', 'smtoff_x_t0_p16_1x1')):
+    v = perf(tag); n = v['instructions'] / (8 + (16 if 'p16' in k else 0))
+    facts[f'smt_{k}'] = {'log': tag, 'slots_per_cycle': v['topdown.slots_p'] / v['cycles'],
+        'one_thread_active_frac': v['cpu_clk_unhalted.one_thread_active'] / v['cycles'],
+        'uops_issued_per_line': v['uops_issued.any'] / n, 'uop_dropping_per_line': v['int_misc.uop_dropping'] / n,
+        'cycles_per_line_this_run': v['cycles'] / n}
+v = perf('issB_t0_p0_1x1'); facts['uops_retired_per_line_p0'] = v['uops_retired.slots'] / (v['instructions'] / 8)   # 8 instructions per line
+facts['load_port_uops_per_t0'] = {}
+for pad in (0, 16, 48):
+    v = perf(f'disp_t0_p{pad}_1x1')
+    facts['load_port_uops_per_t0'][pad] = {'log': f'disp_t0_p{pad}_1x1',
+        'port_2_3_10_per_t0': v['uops_dispatched.port_2_3_10'] / v['sw_prefetch_access.t0'],
+        'offcore_per_t0': v['offcore_requests.data_rd'] / v['sw_prefetch_access.t0']}
+# t1: share of prefetcht1 that produce an offcore request (the rest are dropped); the sweep truth is per request
+facts['t1_offcore_per_prefetch'] = {}
+for pad in (0, 8, 16, 32):
+    x, y = perf(f'sw_pfo_t1_p{pad}_1x1'), perf(f'sw_pfohint_t1_p{pad}_1x1')
+    facts['t1_offcore_per_prefetch'][pad] = (x['offcore_requests.data_rd'] / x['cycles']) / (y['sw_prefetch_access.t1_t2'] / y['cycles'])
+# in-flight window in lines = PEBS p99 / cycles per line (the ROB sets it)
+cpl = lambda d: d['cycles_per_line']
+facts['pebs_window_lines'] = {
+    'smton_p0': out['pebs_smton']['t0'][0]['p99'] / cpl(out['pfo_sweep']['t0'][0]),
+    'smton_p16': out['pebs_smton']['t0'][16]['p99'] / cpl(out['pfo_sweep']['t0'][16]),
+    'smtoff_p0': out['pfo_smtoff']['t0'][0]['pebs']['p99'] / cpl(out['pfo_smtoff']['t0'][0]),
+    'smtoff_p16': out['pfo_smtoff']['t0'][16]['pebs']['p99'] / cpl(out['pfo_smtoff']['t0'][16]),
+    'nop_p16': out['pebs_extra']['nop_t0_p16']['p99'] / cpl(out['pfo_sweep_nop']['t0'][16])}
+facts['_structures'] = {'_source': 'Golden Cove / Sapphire Rapids public figures (Intel opt. manual, Chips and Cheese); '
+                        'halved per thread while the sibling is active (measured: one_thread_active = 0, window ratio)',
+    'ROB': 512, 'load_buffer': 192, 'store_buffer': 114, 'IDQ': 144, 'L1_fill_buffers': 16, 'smt_on_divisor': 2}
+out['facts'] = facts
 json.dump(out, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ground_truth.json'), 'w'), indent=1)
-print(json.dumps({k: {p: round(v['cycles_per_line'], 2) for p, v in d.items()} for k, d in out.items() if k not in ('_doc', 'pfo_sweep', 'pfo_t0_replay', 'pfo_smtoff', 'pebs_smton', 'pfo_sweep_nop')}))
+print(json.dumps({k: {p: round(v['cycles_per_line'], 2) for p, v in d.items()} for k, d in out.items() if k not in ('_doc', 'pfo_sweep', 'pfo_t0_replay', 'pfo_smtoff', 'pebs_smton', 'pfo_sweep_nop', 'pebs_extra', 'facts')}))
 print(json.dumps({h: {p: round(v['cycles_per_line'], 1) for p, v in d.items()} for h, d in out['pfo_sweep'].items()}))

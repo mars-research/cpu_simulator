@@ -1176,5 +1176,117 @@
     "samples": 228205
    }
   }
+ },
+ "pebs_extra": {
+  "nop_t0_p16": {
+   "mean": 92.09757101687937,
+   "p50": 75,
+   "p90": 215,
+   "p99": 294,
+   "le8": 0.2630712227254014,
+   "samples": 2429
+  },
+  "t1_p0": {
+   "mean": 122.83931905177624,
+   "p50": 82,
+   "p90": 305,
+   "p99": 474,
+   "le8": 0.12448458800617823,
+   "samples": 148910
+  },
+  "t1_p32_weak": {
+   "mean": 19.728634107502838,
+   "p50": 5,
+   "p90": 59,
+   "p99": 133,
+   "le8": 0.6722484796124071,
+   "samples": 236124
+  }
+ },
+ "facts": {
+  "topdown_p0_smton": {
+   "log": "issue_t0_p0_1x1",
+   "slots_per_cycle": 3.1981815437086336,
+   "backend_bound": 0.6844051672147633,
+   "bad_spec": 0.00024860998457943453,
+   "retiring": 0.1928441675006658,
+   "frontend_bound": 0.12178195491919126,
+   "_note": "four categories from one run; they sum to ~1 with retired (not issued) uops"
+  },
+  "stall_fracs_p0_smton": {
+   "logs": [
+    "issC_t0_p0_1x1",
+    "rob_t0_p0_1x1"
+   ],
+   "rs_empty": 0.6146703023103214,
+   "no_retire_cycles": 0.9074102335438936,
+   "issue_stall": 0.8663959461848304,
+   "sb_stall": 0.0010206006554447987,
+   "fb_full": 0.935093949912548
+  },
+  "smt_smton": {
+   "log": "smton_x_p0",
+   "slots_per_cycle": 3.2038028954339253,
+   "one_thread_active_frac": 0.0,
+   "uops_issued_per_line": 8.919523462470456,
+   "uop_dropping_per_line": 0.5109018471045469,
+   "cycles_per_line_this_run": 11.178679680853133
+  },
+  "smt_smtoff": {
+   "log": "smtoff_x_t0_p0_1x1",
+   "slots_per_cycle": 5.99976644284585,
+   "one_thread_active_frac": 0.009278130147596526,
+   "uops_issued_per_line": 7.017239501917789,
+   "uop_dropping_per_line": 9.246827842183329e-05,
+   "cycles_per_line_this_run": 9.829628814559662
+  },
+  "smt_smtoff_p16": {
+   "log": "smtoff_x_t0_p16_1x1",
+   "slots_per_cycle": 5.999838586818541,
+   "one_thread_active_frac": 0.009280142402721854,
+   "uops_issued_per_line": 23.023309666461373,
+   "uop_dropping_per_line": 0.00011969888361629705,
+   "cycles_per_line_this_run": 13.231308141253933
+  },
+  "uops_retired_per_line_p0": 7.00940005437162,
+  "load_port_uops_per_t0": {
+   "0": {
+    "log": "disp_t0_p0_1x1",
+    "port_2_3_10_per_t0": 1.0096426850785136,
+    "offcore_per_t0": 1.000616679189231
+   },
+   "16": {
+    "log": "disp_t0_p16_1x1",
+    "port_2_3_10_per_t0": 1.0145585179119392,
+    "offcore_per_t0": 1.0010280427831684
+   },
+   "48": {
+    "log": "disp_t0_p48_1x1",
+    "port_2_3_10_per_t0": 1.0179972735027731,
+    "offcore_per_t0": 1.0012971593534739
+   }
+  },
+  "t1_offcore_per_prefetch": {
+   "0": 0.9201641943896515,
+   "8": 0.9839844687596818,
+   "16": 0.9959496115280195,
+   "32": 0.9991491792996677
+  },
+  "pebs_window_lines": {
+   "smton_p0": 44.91874666243199,
+   "smton_p16": 16.73293729680969,
+   "smtoff_p0": 75.4248076675758,
+   "smtoff_p16": 29.36715276850246,
+   "nop_p16": 17.317516401437697
+  },
+  "_structures": {
+   "_source": "Golden Cove / Sapphire Rapids public figures (Intel opt. manual, Chips and Cheese); halved per thread while the sibling is active (measured: one_thread_active = 0, window ratio)",
+   "ROB": 512,
+   "load_buffer": 192,
+   "store_buffer": 114,
+   "IDQ": 144,
+   "L1_fill_buffers": 16,
+   "smt_on_divisor": 2
+  }
  }
 }

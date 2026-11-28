@@ -1,6 +1,7 @@
 """Trend extraction from measured data only (ground_truth.json + raw logs). usage: python3 analyze.py"""
-import json, re
-GT = '/opt/DRAMHiT/tools/uiCA/tests/xmax/ground_truth.json'; L = '/opt/DRAMHiT/tools/uiCA/tests/results/xmax/logs'
+import json, re, os
+_H = os.path.dirname(os.path.abspath(__file__))
+GT = os.path.join(_H, '../../../xmax/ground_truth.json'); L = os.path.join(_H, '../logs')
 g = json.load(open(GT))
 def perf(t):
     v = {}
