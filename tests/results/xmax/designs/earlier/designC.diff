@@ -1,0 +1,117 @@
+--- /opt/DRAMHiT/tools/uiCA/memsys.py	2026-11-24 17:05:50.834922001 -0700
++++ memsys.py	2026-11-25 15:55:53.239288077 -0700
+@@ -64,6 +64,8 @@
+       'LLCSize': 112 << 20, 'LLCAssoc': 15, 'llcLat': 73,
+       'memLat': 325,
+       'memLatJitter': 0,       # memory latency drawn uniformly from memLat +- memLatJitter per request (seeded: seed)
++      'memLatDist': 'uniform', # 'uniform' (memLat +- memLatJitter) | 'gamma' (memLatMin + gamma, mean memLat, sd memLatSd)
++      'memLatMin': 250, 'memLatSd': 40,
+       'seed': 1,
+       'l2Pipe': 11,            # L1 miss -> request at the L2
+       'l2ToL1': 11,            # data in L2 -> data in L1
+@@ -83,6 +85,8 @@
+                                # with the miss in flight (counted nowhere; cf. l2_rqsts.references)
+       'replayDelay': 4,        # 'replay': cycles from an FB freeing to the replayed uop reaching the FB (wake, pick,
+                                # load pipeline); a new miss that reaches the FB in that window takes the FB first
++      'fbSignal': 'homeless',  # fb_full signal: 'homeless' (x[8] > 0) | 'fullWaiting' (all FBs taken and a request waiting)
++      'replayPick': 'oldest',  # 'replay': which blocked uop a freed FB wakes: 'oldest' | 'random' | 'newest'
+       'ovfComplete': 'fb',     # an overflowed prefetch uop completes at its FB grant ('fb'; PEBS: t0 median
+                                # 218 cycles dispatch -> completion at pad 0) or when it takes its PRQ entry ('prq')
+       't2DirectHold': 'l2',
+@@ -330,7 +334,7 @@
+          self.outstanding += 1                                                           # offcore request sent
+          r.atXQ = clock
+          r.l2Data = clock + (c['llcLat'] if r.level.startswith('LLC') else
+-                             c['memLat'] + self.rng.randint(-c['memLatJitter'], c['memLatJitter']))
++                             self._memLat())
+          self.seq += 1
+          heapq.heappush(self.xq, (r.l2Data, self.seq, r))
+          self._fillL2(r.line)
+@@ -353,6 +357,14 @@
+                              sum(1 for r in self.fb if r.path == 'overflow'), len(self.replays), len(self.blocked) + len(self.stalled),
+                              len(self.blocked) + sum(1 for x in self.replays if x[2].path == 'overflow'))   # x[8]: homeless (went through the PRQ, no FB yet; in-flight replays included) = fb_full signal
+ 
++   def _memLat(self):
++      c = self.cfg
++      if c['memLatDist'] == 'uniform':
++         return c['memLat'] + self.rng.randint(-c['memLatJitter'], c['memLatJitter'])
++      # 'gamma': a fixed floor memLatMin plus a gamma-distributed queueing/bank part (mean memLat, sd memLatSd)
++      m, sd = c['memLat'] - c['memLatMin'], c['memLatSd']
++      return c['memLatMin'] + int(round(self.rng.gammavariate((m / sd) ** 2, sd * sd / m)))
++
+    def _picked(self, r):
+       """the L2 has taken the request (L2 hit, or an XQ entry); claim6: its PRQ entry is freed and, for an
+       L1-bound line, the L2 will ask for an FB once the data is in L2"""
+@@ -369,7 +381,7 @@
+       c = self.cfg
+       for _ in range(nFreed):
+          if self.blocked:
+-            r = heapq.heappop(self.blocked)[1]
++            r = self._pickBlocked()
+          elif self.stalled:
+             r = self.stalled.popleft()
+          else:
+@@ -390,6 +402,16 @@
+             else:
+                self.stalled.appendleft(r)
+ 
++   def _pickBlocked(self):
++      pk = self.cfg['replayPick']
++      if pk == 'oldest':
++         return heapq.heappop(self.blocked)[1]
++      i = self.rng.randrange(len(self.blocked)) if pk == 'random' else max(range(len(self.blocked)), key=lambda j: self.blocked[j][0])
++      self.blocked[i], self.blocked[-1] = self.blocked[-1], self.blocked[i]
++      r = self.blocked.pop()[1]
++      heapq.heapify(self.blocked)
++      return r
++
+    def _admitStalledToPRQ(self, clock):
+       while self.stalled and len(self.prq) < self.cfg['nPRQ'] and len(self.fb) >= self.cfg['nFB']:
+          self._overflow(self.stalled.popleft(), clock)
+@@ -435,6 +457,11 @@
+       # (a woken uop whose replay is on its way is not blocked); _periods = its off -> on transitions (cmask 1, edge)
+       a['fb_sig_frac'] = sum(1 for x in s if x[8] > 0) / n
+       a['fb_sig_periods_per_cycle'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[8] > 0 and x0[8] == 0) / n
++      for nm, f in (('sigB', lambda x: x[0] >= nf), ('sigC', lambda x: x[7] > 0), ('sigD', lambda x: x[0] >= nf and x[1] > 0)):
++         a[nm] = sum(1 for x in s if f(x)) / n           # B: all FBs taken; C: a blocked (not woken) uop; D: all taken and someone waiting
++         a[nm + '_per'] = sum(1 for x0, x1 in zip(s, s[1:]) if f(x1) and not f(x0)) / n
++      if self.cfg['fbSignal'] == 'fullWaiting':          # l1d_pend_miss.fb_full = all FBs taken while a request waits for one
++         a['fb_sig_frac'], a['fb_sig_periods_per_cycle'] = a['sigD'], a['sigD_per']
+       miss = [r for r in self.reqs if firstRnd <= r.rnd <= lastRnd and r.l2Data is not None
+               and not r.level.startswith('L2') and r.level != 'drop']
+       a['W'] = sum(r.l2Data - r.atXQ for r in miss) / max(1, len(miss))
+@@ -456,6 +483,14 @@
+             # overflowed requests whose FB grant (replay) reaches the L2 after the data: cf. l2_rqsts.swpf_hit
+             a[f'{k}_tries'] = sum(r.tries for r in o) / max(1, len(o))   # failed replays per overflowed miss
+             a[f'{k}_late'] = sum(1 for r in o if r.l2Data <= r.fbGrant + self.cfg['l2Pipe']) / len(rk)
++            lat = sorted(r.done - r.t for r in rk if r.resolved)
++            if lat:
++               nl = len(lat)
++               a[f'{k}_lat_q'] = [lat[min(nl - 1, int(q * nl))] for q in (.1, .17, .25, .4, .5, .6, .75, .83, .9, .95, .99)]
++               a[f'{k}_lat_mean'] = sum(lat) / nl
++               a[f'{k}_lat_gt330'] = sum(1 for x in lat if x > 330) / nl
++               for nm, grp in (('dir', [r for r in d if r.adm == r.t]), ('stl', [r for r in rk if r.adm > r.t]), ('ovf', [r for r in o if r.adm == r.t])):
++                  a[f'{k}_lat_{nm}'] = (len(grp) / len(rk), sum(r.done - r.t for r in grp) / max(1, len(grp)))
+       return out
+ 
+ 
+--- /opt/DRAMHiT/tools/uiCA/microArchConfigs.py	2026-11-20 22:02:47.880497079 -0700
++++ microArchConfigs.py	2026-11-25 15:51:14.709487031 -0700
+@@ -186,7 +186,7 @@
+ MicroArchConfigs['EMR'].DSBWidth = 8
+ MicroArchConfigs['EMR'].IDQWidth = 144      # one thread active
+ MicroArchConfigs['EMR'].issueWidth = 6
+-MicroArchConfigs['EMR'].RBWidth = 512
++MicroArchConfigs['EMR'].RBWidth = int(__import__('os').environ.get('EMR_RB', 512))
+ MicroArchConfigs['EMR'].RSWidth = 205       # 97 ALU + 70 load + 38 store scheduler entries
+ MicroArchConfigs['EMR'].retireWidth = 8
+ MicroArchConfigs['EMR'].nDecoders = 6
+@@ -194,7 +194,7 @@
+ MicroArchConfigs['EMR'].preDecodeBlockSize = 32
+ MicroArchConfigs['EMR'].moveEliminationGPRSlots = 'unlimited'
+ MicroArchConfigs['EMR'].fastPointerChasing = False
+-MicroArchConfigs['EMR'].LBWidth = 192       # Golden Cove load buffer
++MicroArchConfigs['EMR'].LBWidth = int(__import__('os').environ.get('EMR_LB', 192))       # Golden Cove load buffer
+ MicroArchConfigs['EMR'].SBWidth = 114       # Golden Cove store buffer
+ MicroArchConfigs['EMR'].storeCommitWidth = 2
+ # Front end / rename, calibrated on Xeon Max 9462 (Sapphire Rapids, same Golden Cove core) with an L1-resident

@@ -1,0 +1,76 @@
+diff --git a/uiCA.py b/tmp/nix-shell.4HmaW7/claude-20023/-opt-DRAMHiT/6ee1d947-9089-4e86-ae04-f861c042caa1/scratchpad/r4a/uiCA_h/uiCA.py
+index 00fe232..6421523 100755
+--- a/uiCA.py
++++ b/tmp/nix-shell.4HmaW7/claude-20023/-opt-DRAMHiT/6ee1d947-9089-4e86-ae04-f861c042caa1/scratchpad/r4a/uiCA_h/uiCA.py
+@@ -502,7 +502,7 @@ class FrontEnd:
+       lsq = self.reorderBuffer.lsq
+       if lsq is not None:
+          lsq.cycle()
+-      if (not self.reorderBuffer.isFull() and not self.scheduler.isFull() # len(self.IDQ) >= uArchConfig.issueWidth and the first check seems to be wrong, but leads to better results
++      if (SMT_ALT_ISSUE(clock) and not self.reorderBuffer.isFull() and not self.scheduler.isFull() # len(self.IDQ) >= uArchConfig.issueWidth and the first check seems to be wrong, but leads to better results
+             and (lsq is None or not lsq.isFull())):
+          issueUops = self.renamer.cycle()
+ 
+@@ -933,6 +933,17 @@ class LoadStoreQueue:
+                del self.concreteStoreDict[sb.concreteAddress] # written to L1: no longer forwards
+ 
+ 
++# r4a: SMT thread alternation (UICA_SMTALT=issue|retire|both[:period]): with both hyperthreads active, Golden Cove
++# allocation (rename) and retirement serve one thread per cycle and alternate (Intel optimization manual, HT section:
++# "the allocator alternates selection each cycle"; retirement alternates likewise). Only applied in -smt runs (UICA_SMTALT
++# is set by the caller); the sibling is assumed to always want its slot (upper bound: sibling spins with pause).
++_alt = os.environ.get('UICA_SMTALT', '')
++_PFRET = bool(os.environ.get('UICA_PFRET'))
++_altMode, _, _altPer = _alt.partition(':'); _altPer = int(_altPer or 2)
++_altOn = [False]   # set in main() for -smt runs only
++def SMT_ALT_ISSUE(clock): return not _altOn[0] or not (_altMode in ('issue', 'both') and clock % _altPer)
++def SMT_ALT_RETIRE(clock): return not _altOn[0] or not (_altMode in ('retire', 'both') and clock % _altPer)
++
+ class ReorderBuffer:
+    def __init__(self, retireQueue, uArchConfig: MicroArchConfig, lsq=None):
+       self.uops = deque()
+@@ -952,11 +963,14 @@ class ReorderBuffer:
+ 
+    def retireUops(self, clock):
+       nRetiredInSameCycle = 0
++      if not SMT_ALT_RETIRE(clock): return
+       for _ in range(0, self.uArchConfig.retireWidth):
+          if not self.uops: break
+          fusedUop = self.uops[0]
+          unfusedUops = fusedUop.getUnfusedUops()
+-         if all((u.executed is not None and u.executed < clock) for u in unfusedUops):
++         if all((u.executed is not None and u.executed < clock)
++                or (_PFRET and u.memReq is not None and u.memReq.kind.startswith('pf') and u.dispatched is not None and u.dispatched + 1 < clock)
++                for u in unfusedUops):   # _PFRET: DIAGNOSTIC ONLY (prefetch retires 2 cycles after dispatch)
+             self.uops.popleft()
+             self.retireQueue.append(fusedUop)
+             if self.lsq is not None:
+@@ -2365,6 +2379,20 @@ def reportExecution(execution, instructions, frontEnd, memSys, perfEvents, round
+          st[0] += 1
+          st[1] += 1 if instrI.taken else 0
+ 
++   if os.environ.get('UICA_DUMP'):
++      import pickle
++      pf = []
++      for instrI in frontEnd.allGeneratedInstrInstances:
++         for lam in instrI.uops:
++            for fu in lam.getFusedUops():
++               for u in fu.getUnfusedUops():
++                  if u.prop.isLoadUop:
++                     pf.append((instrI.rnd, getattr(fu, 'issued', None), u.dispatched, u.executed, getattr(fu, 'retired', None)))
++      reqs = [(r.rnd, r.t, r.path, r.fbGrant, r.fbRelease, r.l2Data) for r in memSys.reqs]
++      fbn = {c: x[0] for c, x in memSys.samples.items()}
++      rbfull = [c for c, e in perfEvents.items() if 'RBFull' in e]
++      pickle.dump(dict(pf=pf, reqs=reqs, fbn=fbn, ret=memSys.retireLog if hasattr(memSys, 'retireLog') else None, rbfull=rbfull,
++                       rr=roundRetired), open(os.environ['UICA_DUMP'], 'wb'))
+    summary = memSys.summary(winFirst, last)
+    summary['TP'] = TP
+    if 'window_cycles' in summary:
+@@ -2495,6 +2523,7 @@ def main():
+ 
+    uArchConfig = MicroArchConfigs[args.arch]
+    if args.smt:
++      _altOn[0] = True
+       uArchConfig = copy.deepcopy(uArchConfig)
+       for k in ('RBWidth', 'LBWidth', 'SBWidth', 'IDQWidth'):
+          setattr(uArchConfig, k, getattr(uArchConfig, k) // 2)

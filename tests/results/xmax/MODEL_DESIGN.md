@@ -101,7 +101,7 @@ Pad-0 extras, SMT on: swpf_hit .264 / .257; xq_full .14 / .16; PEBS p50 198 / 21
   Usage: `bash designs/run_base.sh <uiCA dir> X $F; python3 designs/score.py <uiCA dir>/tests/xmax/build/compare_X -v`,
   with `F="prqMode=fbid homelessMax=10 fbidWindow=8 fbidIdle=8 t2OverflowHold=60 fbidSig=reserved dropT2OnXQFull=false memLatDist=gamma memLat=338 memLatMin=270 memLatSd=50"`.
 - Final design: `designs/fbid_final.diff` (not merged into memsys.py; the tree still runs `prqMode=replay`).
-- Earlier designs (S, hcap, K16) were not kept.
+- Earlier designs, agent briefs: `designs/earlier/` (README there). Plot / diagram scripts: `tools/` (`draw_model.py` makes `model_schematic.png`).
 - Changes in the real tree:
   - `uiCA.py`: `-smt` flag, and a termination fix for long nop pads.
   - `compare.py`: `--padins nop`, `--only smtoff`, `--nosmt`.

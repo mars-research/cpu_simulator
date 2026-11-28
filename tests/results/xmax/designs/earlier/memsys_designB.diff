@@ -1,0 +1,344 @@
+--- memsys.orig.py	2026-11-25 15:51:28.414329678 -0700
++++ memsys.py	2026-11-25 16:05:07.483895996 -0700
+@@ -83,6 +83,18 @@
+                                # with the miss in flight (counted nowhere; cf. l2_rqsts.references)
+       'replayDelay': 4,        # 'replay': cycles from an FB freeing to the replayed uop reaching the FB (wake, pick,
+                                # load pipeline); a new miss that reaches the FB in that window takes the FB first
++      'wakeDelay': 4,          # 'wake': cycles from the wake signal to the first re-dispatch of a woken uop
++      'wakeRate': 1,           # 'wake': woken uops re-dispatched per cycle (oldest first; P6 MOB: one per cycle)
++      'wakeOn': 'release',     # 'wake': 'release' = every FB release fires the wake signal; 'notfull' = only a 16 -> 15 transition
++      'newRace': True,
++      'fbArbAge': 'age',       # 'aged': a freed FB goes to the oldest waiting uop (PRQ holder or never-sent), 'prqFirst'
++      'prqOrder': 'age',       # 'aged': PRQ holders take FBs in program order ('age') or in PRQ admission order ('fifo')
++      'prqReserve': False,
++      'readyFirst': False,
++      'fbResHard': True,       # 'aged'+horizon: the FB offered to a woken core uop is reserved for it (else a homeless entry
++                               # that becomes due meanwhile may take it)
++      'ageFallback': None,     # 'aged'+horizon: no entry due -> the oldest homeless entry sent >= this many cycles ago
++      'horizon': None,         # 'aged': see _tickA (earliest-data-first FB grant to homeless entries, within this horizon)     # 'aged': a freed FB goes first to a PRQ holder whose data is already in L2 (L2 'data ready' push)     # 'aged': a PRQ entry freed is reserved for the woken never-sent uop (no steal by new dispatches)         # 'wake': a new dispatch may take a free FB / PRQ entry ahead of older woken/asleep uops
+       'ovfComplete': 'fb',     # an overflowed prefetch uop completes at its FB grant ('fb'; PEBS: t0 median
+                                # 218 cycles dispatch -> completion at pad 0) or when it takes its PRQ entry ('prq')
+       't2DirectHold': 'l2',
+@@ -121,7 +133,7 @@
+ class Req:
+    """One access. Once resolved, ready (data ready; loads) and done (earliest finish of the uop) are known."""
+    __slots__ = ('rnd', 'kind', 'toL1', 'line', 't', 'path', 'level', 'fbGrant', 'fbRelease', 'atL2', 'l2Data',
+-                'l1Data', 'ready', 'done', 'resolved', 'merged', 'adm', 'atXQ', 'tries')
++                'l1Data', 'ready', 'done', 'resolved', 'merged', 'adm', 'atXQ', 'tries', 'replayLookup')
+ 
+    def __init__(self, rnd, kind, toL1, line, t):
+       self.rnd, self.kind, self.toL1, self.line, self.t = rnd, kind, toL1, line, t
+@@ -133,6 +145,7 @@
+       self.merged = []        # loads that hit this line while it is on its way to L1
+       self.adm = None         # time the miss took an FB or a PRQ entry (> t if it stalled)
+       self.atXQ = None        # time it got its XQ entry (offcore request sent)
++      self.replayLookup = None
+       self.tries = 0          # 'replay': replays that found no FB free
+ 
+ 
+@@ -153,6 +166,13 @@
+       self.stalled = deque()       # misses that found FBs and PRQ full: not sent, uop not complete; oldest first
+       self.blocked = []            # 'replay': heap (program order, req) of blocked uops (overflowed: waiting for an FB)
+       self.replays = []            # 'replay': heap (arrival at the FB, seq, req) of replays on their way
++      self.asleep = []             # 'wake': heap (program order, req) of uops blocked for want of an FB (DCU_BLK)
++      self.woken = []              # 'wake': heap (program order, ready time, req) of woken uops awaiting re-dispatch
++      self.prqQ = []               # 'aged': heap (order, req) of PRQ holders without an FB
++      self.fbWakes = 0
++      self.fbRes = self.prqRes = 0 # 'aged': FBs / PRQ entries reserved for woken never-sent uops
++      self.rejectedNow = 0         # 'wake': rejections (uop found no FB / PRQ entry) this cycle
++      self.wakes = 0
+       self.fillPending = []        # claim6: heap (l2Data, seq, req) of overflowed L1-bound lines, until data in L2
+       self.toL2 = []               # heap (atL2, seq, req): requests on their way to the L2
+       self.xq = []                 # heap (l2Data, seq, req): XQ entries in use
+@@ -232,6 +252,10 @@
+       r.level = 'L2' if inL2 else ('LLC' if self.LLC.lookup(r.line) else 'MEM')
+       self.reqs.append(r)
+       self.inflight[r.line] = r
++      if self.cfg['prqMode'] == 'wake':
++         return self._dispatchW(r, t, new=True)
++      if self.cfg['prqMode'] == 'aged':
++         return self._newA(r, t)
+       if self.stalled and not (self.cfg['prqMode'] == 'replay' and len(self.fb) < self.cfg['nFB']):
+          self.stalled.append(r)                            # in order behind older stalled misses
+       elif len(self.fb) < self.cfg['nFB'] and not (self.cfg['fbArb'] == 'old' and self.fbWait):
+@@ -251,6 +275,8 @@
+       self.prq.add(r)
+       if self.cfg['prqMode'] == 'claim7':
+          self.fbWait.append(r)
++      elif self.cfg['prqMode'] in ('wake', 'aged'):
++         pass
+       elif self.cfg['prqMode'] == 'replay':
+          heapq.heappush(self.blocked, ((r.rnd, r.t), r))
+       if r.level != 'L2':
+@@ -268,7 +294,7 @@
+       c = self.cfg
+       r.fbGrant = g
+       self.fb.append(r)
+-      if r.path == 'overflow' and self.cfg['prqRelease'] == 'grant' and self.cfg['prqMode'] == 'claim7':
++      if r.path == 'overflow' and self.cfg['prqRelease'] == 'grant' and self.cfg['prqMode'] in ('claim7', 'wake', 'aged'):
+          self.prq.discard(r)
+       if not r.toL1:
+          if r.path == 'overflow':
+@@ -307,6 +333,15 @@
+       self.fb = [r for r in self.fb if r.fbRelease is None or r.fbRelease > clock]     # FB holds that ended
+       if c['prqMode'] == 'replay':
+          self._replay(clock, nFb - len(self.fb))
++      if c['prqMode'] == 'aged':
++         self.rejectedNow = 0
++         self._tickA(clock)
++      if c['prqMode'] == 'wake':
++         self.rejectedNow = 0
++         nRel = nFb - len(self.fb)
++         if nRel and (c['wakeOn'] == 'release' or nFb >= c['nFB']):
++            self._wake(clock)
++         self._redispatch(clock)
+       if c['prqRelease'] == 'data':                                                      # lines handed to an FB
+          self.prq = {r for r in self.prq if r.fbGrant is None or r.l2Data is None or max(r.fbGrant, r.l2Data) > clock}
+       while self.xq and self.xq[0][0] <= clock:                                          # data back in L2
+@@ -322,6 +357,11 @@
+             r.level = 'drop'
+             r.l2Data = clock
+             self.prq.discard(r)
++            if c['prqMode'] == 'aged':
++               self._prqDrop(r)
++               r.fbGrant = r.fbRelease = clock
++               if not r.resolved:
++                  self._resolve(r, None, r.adm + 1)
+             self.inflight.pop(r.line, None)
+          else:
+             self.xqWait.append(r)
+@@ -340,22 +380,31 @@
+          self.fbWait.append(heapq.heappop(self.fillPending)[2])                          # the L1 fill needs an FB
+       if c['prqMode'] == 'replay':
+          self._admitStalledToPRQ(clock)
++      elif c['prqMode'] == 'wake':
++         pass
+       elif c['fbArb'] == 'old':
+          self._grantWaiters(clock)
+ 
+    def endCycle(self, clock):
+-      if self.cfg['fbArb'] == 'new' and self.cfg['prqMode'] != 'replay':
++      if self.cfg['fbArb'] == 'new' and self.cfg['prqMode'] not in ('replay', 'wake', 'aged'):
+          self._grantWaiters(clock)
+       for line in [l for l, r in self.inflight.items()
+                    if (r.l1Data if r.toL1 else r.l2Data) is not None and (r.l1Data if r.toL1 else r.l2Data) <= clock]:
+          del self.inflight[line]
+       self.samples[clock] = (len(self.fb), len(self.fbWait) + len(self.stalled) + len(self.blocked) + len(self.replays), len(self.xq), self.outstanding, len(self.prq),
+                              sum(1 for r in self.fb if r.path == 'overflow'), len(self.replays), len(self.blocked) + len(self.stalled),
+-                             len(self.blocked) + sum(1 for x in self.replays if x[2].path == 'overflow'))   # x[8]: homeless (went through the PRQ, no FB yet; in-flight replays included) = fb_full signal
++                             len(self.blocked) + sum(1 for x in self.replays if x[2].path == 'overflow'),
++                             len(self.asleep), sum(1 for x in self.asleep if x[1].path is None), self.rejectedNow,
++                             len(self.woken))   # x[8]: homeless (went through the PRQ, no FB yet; in-flight replays included) = fb_full signal
+ 
+    def _picked(self, r):
+       """the L2 has taken the request (L2 hit, or an XQ entry); claim6: its PRQ entry is freed and, for an
+       L1-bound line, the L2 will ask for an FB once the data is in L2"""
++      if self.cfg['prqMode'] == 'aged' and r.path == 'overflow' and not r.toL1:
++         self._prqDrop(r)                                  # t1/t2 need no L1 fill: entry freed when the L2 takes it
++         r.fbGrant = r.fbRelease = r.l2Data if r.l2Data is not None else r.atL2   # (stats only; holds no FB)
++         if not r.resolved:
++            self._resolve(r, None, r.adm + 1)
+       if self.cfg['prqMode'] in ('claim6', 'replay') and r.path == 'overflow':
+          self.prq.discard(r)
+          if r.toL1 and self.cfg['prqMode'] == 'claim6':
+@@ -390,6 +439,156 @@
+             else:
+                self.stalled.appendleft(r)
+ 
++   # --- 'wake': P6-MOB-like blocking (DCU_BLK) + claim-7 PRQ ----------------------------------------
++   def _dispatchW(self, r, t, new=False):
++      """a (re-)dispatched uop at the FB: PRQ holder -> needs an FB; others -> FB, else PRQ entry (homeless), else
++      blocked (asleep). new: first dispatch from the scheduler."""
++      c = self.cfg
++      older = new and not c['newRace'] and (self.asleep or self.woken)
++      fbFree = len(self.fb) < c['nFB'] and not older
++      if r.path == 'overflow':
++         if fbFree:
++            r.replayLookup = t
++            self._grant(r, t)
++            return
++         self.rejectedNow += 1
++      elif fbFree:
++         r.adm = t
++         r.path = 'direct'
++         self._send(r, t)
++         self._grant(r, t)
++         return
++      elif len(self.prq) < c['nPRQ'] and not older:
++         self._overflow(r, t)                               # sent to L2 as homeless; the uop waits for an FB
++      else:
++         self.rejectedNow += 1
++      if r.path == 'overflow' and r.fbGrant is None or r.path is None:
++         if r.path == 'overflow' and r.adm != t:
++            r.tries += 1
++         heapq.heappush(self.asleep, ((r.rnd, r.t), r))
++
++   def _wake(self, clock):
++      self.wakes += 1
++      while self.asleep:
++         o, r = heapq.heappop(self.asleep)
++         heapq.heappush(self.woken, (o, clock + self.cfg['wakeDelay'], r))
++
++   def _redispatch(self, clock):
++      n, keep = 0, []
++      while self.woken and n < self.cfg['wakeRate']:
++         o, rt, r = heapq.heappop(self.woken)
++         if rt > clock:
++            keep.append((o, rt, r))
++            continue
++         n += 1
++         self._dispatchW(r, clock)
++      for x in keep:
++         heapq.heappush(self.woken, x)
++
++   # --- 'aged': claim-7 PRQ (memory-side FB handoff) + targeted wake of never-sent uops ---------------
++   def _newA(self, r, t):
++      c = self.cfg
++      if len(self.fb) + self.fbRes < c['nFB']:
++         r.path = 'direct'; r.adm = t; self._send(r, t); self._grant(r, t)
++      elif len(self.prq) + self.prqRes < c['nPRQ']:
++         self._overflow(r, t)
++         self._prqPush(r)
++      else:
++         self.rejectedNow += 1
++         heapq.heappush(self.asleep, ((r.rnd, r.t), r))
++
++   def _prqDrop(self, r):
++      self.prq.discard(r)
++      n = len(self.prqQ)
++      self.prqQ = [x for x in self.prqQ if x[2] is not r]
++      if len(self.prqQ) != n:
++         heapq.heapify(self.prqQ)
++
++   def _prqPush(self, r):
++      self.seq += 1
++      if self.cfg['prqOrder'] == 'slot':           # lowest free PRQ slot; FB grants pick the lowest slot (priority encoder)
++         used = {x[0][0] for x in self.prqQ}
++         slot = next(i for i in range(10 ** 6) if i not in used)
++         key = (slot, 0)
++      else:
++         key = (r.rnd, r.t) if self.cfg['prqOrder'] == 'age' else (-1, self.seq)
++      heapq.heappush(self.prqQ, (key, (r.rnd, r.t), r))
++
++   def _tickA(self, clock):
++      c = self.cfg
++      while len(self.fb) + self.fbRes < c['nFB'] and (self.prqQ or self.asleep):   # freed FBs, oldest waiting first
++         if c['horizon'] is not None:              # grant only to a homeless entry whose data is due within the horizon
++            rd = [x for x in self.prqQ if x[2].l2Data is not None and x[2].l2Data - clock <= c['horizon']]
++            if rd:
++               x = min(rd, key=lambda x: (x[2].l2Data, x[1]))
++               self.prqQ.remove(x); heapq.heapify(self.prqQ)
++               x[2].replayLookup = clock
++               self._grant(x[2], clock)
++               continue
++            if c['ageFallback'] is not None:          # else the oldest-sent homeless entry, once it is old enough
++               old = [x for x in self.prqQ if clock - x[2].adm >= c['ageFallback']]
++               if old:
++                  x = min(old, key=lambda x: x[0])         # by the PRQ's own order (age, fifo or slot index)
++                  self.prqQ.remove(x); heapq.heapify(self.prqQ)
++                  x[2].replayLookup = clock
++                  self._grant(x[2], clock)
++                  continue
++            if not self.asleep:
++               break                               # FB stays free: taken by the next new dispatch (direct)
++            if not c['fbResHard']:
++               nFree = c['nFB'] - len(self.fb) - self.fbRes
++               if self.fbWakes >= nFree:
++                  break                            # enough core uops already woken for the free FBs
++               o, r = heapq.heappop(self.asleep)
++               self.fbWakes += 1
++               heapq.heappush(self.woken, (clock + c['wakeDelay'], o, r, 'fbsoft'))
++               continue
++            o, r = heapq.heappop(self.asleep)
++            self.fbRes += 1
++            heapq.heappush(self.woken, (clock + c['wakeDelay'], o, r, 'fb'))
++            continue
++         if c['readyFirst']:
++            rd = [x for x in self.prqQ if x[2].l2Data is not None and x[2].l2Data <= clock]
++            if rd:
++               x = min(rd, key=lambda x: x[1])
++               self.prqQ.remove(x); heapq.heapify(self.prqQ)
++               x[2].replayLookup = clock
++               self._grant(x[2], clock)
++               continue
++         usePrq = self.prqQ and (not self.asleep or c['fbArbAge'] == 'prqFirst' or self.prqQ[0][1] < self.asleep[0][0])
++         if usePrq:
++            r = heapq.heappop(self.prqQ)[2]
++            r.replayLookup = clock
++            self._grant(r, clock)                     # PRQ entry hands its address to the FB; entry freed (claim 7)
++         else:
++            o, r = heapq.heappop(self.asleep)
++            self.fbRes += 1
++            heapq.heappush(self.woken, (clock + c['wakeDelay'], o, r, 'fb'))
++      while self.asleep and len(self.prq) + self.prqRes < c['nPRQ'] - sum(1 for x in self.woken if x[3] == 'prq' and not c['prqReserve']):
++         o, r = heapq.heappop(self.asleep)              # a PRQ entry freed: wake the oldest never-sent uop
++         if c['prqReserve']:
++            self.prqRes += 1
++         heapq.heappush(self.woken, (clock + c['wakeDelay'], o, r, 'prq'))
++      n = 0
++      while self.woken and self.woken[0][0] <= clock and n < c['wakeRate']:
++         _, o, r, why = heapq.heappop(self.woken); n += 1
++         if why == 'fb':
++            self.fbRes -= 1
++            r.path = 'direct'; r.adm = clock; self._send(r, clock); self._grant(r, clock)
++            continue
++         if why == 'fbsoft':
++            self.fbWakes -= 1
++         elif c['prqReserve']:
++            self.prqRes -= 1
++         if len(self.fb) + self.fbRes < c['nFB']:
++            r.path = 'direct'; r.adm = clock; self._send(r, clock); self._grant(r, clock)
++         elif len(self.prq) + self.prqRes < c['nPRQ']:
++            self._overflow(r, clock)
++            self._prqPush(r)
++         else:
++            r.tries += 1; self.rejectedNow += 1
++            heapq.heappush(self.asleep, (o, r))
++
+    def _admitStalledToPRQ(self, clock):
+       while self.stalled and len(self.prq) < self.cfg['nPRQ'] and len(self.fb) >= self.cfg['nFB']:
+          self._overflow(self.stalled.popleft(), clock)
+@@ -416,6 +615,15 @@
+       s = [v for k, v in self.samples.items() if t0 <= k <= t1]
+       n = max(1, len(s))
+       out['window_cycles'] = (t0, t1)
++      import os
++      if os.environ.get('MEMTRACE'):
++         with open(os.environ['MEMTRACE'], 'w') as f:
++            for k in sorted(self.samples):
++               if t0 <= k <= t1:
++                  f.write(f"{k} {' '.join(map(str, self.samples[k]))}\n")
++            for r in self.reqs:
++               if firstRnd <= r.rnd <= lastRnd and r.fbRelease is not None:
++                  f.write(f"R {r.rnd} {r.t} {r.adm} {r.path} {r.atL2} {r.atXQ} {r.l2Data} {r.fbGrant} {r.l1Data} {r.tries}\n")
+       a = out['avg']
+       a['fb_full_frac'] = sum(1 for x in s if x[0] >= self.cfg['nFB']) / n
+       a['fb_wait_frac'] = sum(1 for x in s if x[1] > 0) / n
+@@ -435,6 +643,14 @@
+       # (a woken uop whose replay is on its way is not blocked); _periods = its off -> on transitions (cmask 1, edge)
+       a['fb_sig_frac'] = sum(1 for x in s if x[8] > 0) / n
+       a['fb_sig_periods_per_cycle'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[8] > 0 and x0[8] == 0) / n
++      if len(s[0]) > 9:
++         for j, nm in ((9, 'asleep'), (10, 'asleepS'), (11, 'reject'), (12, 'woken')):
++            a[f'sig_{nm}_frac'] = sum(1 for x in s if x[j] > 0) / n
++            a[f'sig_{nm}_per'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[j] > 0 and x0[j] == 0) / n
++            a[f'mean_{nm}'] = sum(x[j] for x in s) / n
++         a['sig_fbfull16_frac'] = a['fb_full_frac']
++         a['sig_fbfull16_per'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[0] >= nf and x0[0] < nf) / n
++         a['wakes_per_cycle'] = self.wakes / max(1, len(self.samples))
+       miss = [r for r in self.reqs if firstRnd <= r.rnd <= lastRnd and r.l2Data is not None
+               and not r.level.startswith('L2') and r.level != 'drop']
+       a['W'] = sum(r.l2Data - r.atXQ for r in miss) / max(1, len(miss))
+@@ -455,6 +671,12 @@
+             a[f'{k}_k'] = sum(r.fbGrant - r.adm for r in o) / max(1, len(o))
+             # overflowed requests whose FB grant (replay) reaches the L2 after the data: cf. l2_rqsts.swpf_hit
+             a[f'{k}_tries'] = sum(r.tries for r in o) / max(1, len(o))   # failed replays per overflowed miss
++            for nm, base in (('lat', lambda r: r.adm), ('lat0', lambda r: r.t)):
++               L = sorted(r.done - base(r) for r in rk if r.done is not None)
++               if L:
++                  q = lambda f: L[min(len(L) - 1, int(f * len(L)))]
++                  a[f'{k}_{nm}'] = {'mean': sum(L) / len(L), 'p18': q(.18), 'p50': q(.5), 'p95': q(.95), 'p99': q(.99),
++                                    'le8': sum(1 for x in L if x <= 8) / len(L), 'gt325': sum(1 for x in L if x > 325) / len(L)}
+             a[f'{k}_late'] = sum(1 for r in o if r.l2Data <= r.fbGrant + self.cfg['l2Pipe']) / len(rk)
+       return out
+ 

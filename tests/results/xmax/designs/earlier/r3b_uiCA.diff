@@ -1,0 +1,20 @@
+--- uiCA.orig.py	2026-11-25 17:53:37.962919510 -0700
++++ uiCA/uiCA.py	2026-11-25 17:53:37.986919226 -0700
+@@ -2175,6 +2175,8 @@
+    unroll = (not instructions[-1].isBranchInstr)
+    frontEnd = FrontEnd(instructions, rb, scheduler, uArchConfig, unroll, alignmentOffset, initPolicy, perfEvents, simpleFrontEnd, execution)
+    frontEnd.renamer.memSys = memSys
++   if memSys is not None:
++      memSys.rob = rb                # the memory model may look at the ROB head (designS at-retirement option)
+    if lsq is not None:
+       lsq.concreteStoreDict = frontEnd.renamer.concreteStoreDict
+ 
+@@ -2188,6 +2190,8 @@
+       frontEnd.cycle(clock)
+       if memSys is not None:
+          memSys.endCycle(clock)
++         memSys.retireLog[clock] = len(retireQueue)
++         memSys.rsLog[clock] = (len(scheduler.uops), rb.isFull())
+       while retireQueue:
+          fusedUop = retireQueue.popleft()
+          for uop in fusedUop.getUnfusedUops():

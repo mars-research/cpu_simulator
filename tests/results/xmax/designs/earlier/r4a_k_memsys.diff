@@ -1,0 +1,477 @@
+diff --git a/memsys.py b/tmp/nix-shell.4HmaW7/claude-20023/-opt-DRAMHiT/6ee1d947-9089-4e86-ae04-f861c042caa1/scratchpad/r4a/uiCA_k/memsys.py
+index e900e9a..7642619 100644
+--- a/memsys.py
++++ b/tmp/nix-shell.4HmaW7/claude-20023/-opt-DRAMHiT/6ee1d947-9089-4e86-ae04-f861c042caa1/scratchpad/r4a/uiCA_k/memsys.py
+@@ -63,6 +63,8 @@ PRESETS = {
+       'L2Size': 2 << 20, 'L2Assoc': 16,
+       'LLCSize': 112 << 20, 'LLCAssoc': 15, 'llcLat': 73,
+       'memLat': 325,
++      'memLatDist': 'uniform', # 'uniform' (memLat +- memLatJitter) | 'gamma' (memLatMin + gamma, mean memLat, sd memLatSd)
++      'memLatMin': 250, 'memLatSd': 40,
+       'memLatJitter': 0,       # memory latency drawn uniformly from memLat +- memLatJitter per request (seeded: seed)
+       'seed': 1,
+       'l2Pipe': 11,            # L1 miss -> request at the L2
+@@ -81,6 +83,60 @@ PRESETS = {
+                                # it holds until the line is in L1 (t0) / for t2OverflowHold (t1); the replay looks
+                                # up L2: a hit if the data is already there (cf. l2_rqsts.swpf_hit), else it merges
+                                # with the miss in flight (counted nowhere; cf. l2_rqsts.references)
++      # --- designS: 'fbq' = FB-ID oversubscription. A miss that finds all FBs taken is sent to the L2 at once
++      # (homeless, cf. l2_rqsts.hwpf_miss) tagged with the ID of a busy FB (fbqLink); the L2 can return a line only into
++      # the FB whose ID the request carries, so the requests bound to FB j are served in order (FIFO per FB ID) as FB j
++      # frees: the freed FB takes the next request bound to it at once (fbqHandoff cycles; no core replay, the t0 was
++      # dispatched once) and sends it to the L2 again: an L2 hit if the data is there (l2_rqsts.swpf_hit, +1 reference),
++      # else it merges with the miss in flight. An FB that frees with no request bound to it stays free until the next
++      # new miss takes it (direct). The prefetch uop completes at its FB grant.
++      'fbqLink': 'hash',       # which busy FB a homeless request is bound to: 'hash' (line address bits), 'rr'
++                               # (round-robin pointer), 'random', 'least' (FB with the fewest bound requests),
++                               # 'oldest' (FB granted longest ago)
++      'fbqNewWins': False,     # a new miss dispatched while a freed FB waits for its handoff (fbqHandoff cycles) takes
++                               # that FB (direct); the bound request keeps waiting for the FB's next release
++      'fbqHomelessMax': 0,     # >0: at most this many FBs may be held by homeless (bound) requests at once (cf. the
++                               # E-core L1_HOMELESS_THRESHOLD); a freed FB that would exceed it is left for new misses
++      'fbqHandoff': 0,         # cycles from FB release to the handoff to the next bound request
++      'fbqCap': 0,             # max requests bound per FB (0: no cap); a miss finding all queues at the cap stalls
++      'fbqReady': False,       # a freed FB j first takes a bound request whose data is already in L2 (else FIFO)
++      'fbqSteal': False,
++      'fbqAtRet': 0,           # 1: a homeless t0 that is the oldest uop in the ROB (blocks retirement) takes the next
++                               # FB that frees (or a free one) ahead of the requests bound to it; 2: only while the
++                               # ROB is full; 0: off
++      'fbqAtRetWait': 0,       # fbqAtRet: the ROB-head t0 gets priority only after it has been the ROB head (blocking
++                               # retirement) for this many cycles (anti-starvation escalation)
++      'fbqStealReady': False,  # fbqStealDelay: only a bound request whose line is already in L2 may take the idle FB
++      'fbqStealDelay': -1,     # >= 0: an FB that has been free this many cycles with no new miss taking it takes the
++                               # oldest request bound to another FB (the L2 re-tags it); -1: never       # a freed FB with no request bound to it takes the oldest bound request of another FB
++      # --- r3b: FB allocation arbiter between the L1 miss pipeline (new demand / SW-prefetch misses) and the L2
++      # homeless-handoff port (requests bound to the freed FB). A weighted round-robin: of every fbqArbN contended
++      # releases (a release with a request bound to the FB), one is a demand slot: the FB is left free (fb_full drops)
++      # and offered to the miss pipeline for fbqArbT cycles; the first new miss in that window takes it (direct); if
++      # none comes, the bound request gets it at the end of the window. The other fbqArbN-1 go to the bound request
++      # in the same cycle (no fb_full gap). 0: off (design S).
++      'fbqArbN': 0,
++      'fbqArbT': 8,
++      'fbqArbVisible': True,   # False: an FB in its demand slot counts as allocated (reserved for the handoff) for
++                               # the fb_full signal; only a new miss may take it before the handoff arrives
++      'fbqArbCount': 'contended',  # 'contended' (count only releases with a bound request) | 'all' (every release)
++      # a homeless prefetcht1/t2 (fills the L2 only) is not bound to an FB: it is sent to the L2 as an L2 prefetch
++      # and the uop completes when the L2 takes it (L2 hit, or its XQ entry); False: design S (bound, takes an FB)
++      'fbqT1NoFB': False,
++      # r3b 'reg': the L1 miss pipeline keeps the newest miss that found no free FB in a one-entry holding register
++      # (it is not sent yet; the uop waits). An FB that frees goes to the register first (fixed priority over the
++      # L2 homeless-handoff port; the miss is then sent with its FB = direct). A younger miss that finds no free FB
++      # pushes the waiting one out: it is sent to the L2 as a homeless request (bound to an FB ID as in design S;
++      # a t1 with fbqT1NoFB needs no FB). fbSignal 'reg': fb_full = the register is occupied (a demand request
++      # waiting for an FB, cf. the l1d_pend_miss.fb_full definition).
++      'fbqReg': False,
++      'fbqRegN': 0,            # >0: weighted round-robin at a contended release (a request is bound to the freed FB):
++                               # the register wins one of every fbqRegN contended releases (credit kept while the
++                               # register is empty); uncontended releases always go to the register. 0: fixed priority
++
++      'fbSignal': 'allTaken',  # fb_full signal: 'allTaken' (all FBs allocated) | 'homeless' (old x[8] > 0)
++      'latOff': 4,             # PEBS latency = done - dispatch + latOff (model completes a prefetch 1 cycle after its
++                               # FB grant; PEBS reports 5 for a direct)
+       'replayDelay': 4,        # 'replay': cycles from an FB freeing to the replayed uop reaching the FB (wake, pick,
+                                # load pipeline); a new miss that reaches the FB in that window takes the FB first
+       'ovfComplete': 'fb',     # an overflowed prefetch uop completes at its FB grant ('fb'; PEBS: t0 median
+@@ -121,7 +177,7 @@ class Cache:
+ class Req:
+    """One access. Once resolved, ready (data ready; loads) and done (earliest finish of the uop) are known."""
+    __slots__ = ('rnd', 'kind', 'toL1', 'line', 't', 'path', 'level', 'fbGrant', 'fbRelease', 'atL2', 'l2Data',
+-                'l1Data', 'ready', 'done', 'resolved', 'merged', 'adm', 'atXQ', 'tries')
++                'l1Data', 'ready', 'done', 'resolved', 'merged', 'adm', 'atXQ', 'tries', 'fbId')
+ 
+    def __init__(self, rnd, kind, toL1, line, t):
+       self.rnd, self.kind, self.toL1, self.line, self.t = rnd, kind, toL1, line, t
+@@ -134,6 +190,7 @@ class Req:
+       self.adm = None         # time the miss took an FB or a PRQ entry (> t if it stalled)
+       self.atXQ = None        # time it got its XQ entry (offcore request sent)
+       self.tries = 0          # 'replay': replays that found no FB free
++      self.fbId = None
+ 
+ 
+ class MemSystem:
+@@ -153,6 +210,24 @@ class MemSystem:
+       self.stalled = deque()       # misses that found FBs and PRQ full: not sent, uop not complete; oldest first
+       self.blocked = []            # 'replay': heap (program order, req) of blocked uops (overflowed: waiting for an FB)
+       self.replays = []            # 'replay': heap (arrival at the FB, seq, req) of replays on their way
++      nf = c['nFB']
++      self.fbq = [deque() for _ in range(nf)]   # 'fbq': requests bound to each FB ID, in order
++      self.fbFree = list(range(nf))             # 'fbq': free FB IDs
++      self.fbOcc = [None] * nf                  # 'fbq': request holding each FB
++      self.handoffs = []                        # 'fbq': heap (time, seq, fbId) of pending handoffs
++      self.rrPtr = 0
++      self.freeSince = {}
++      self.rob = None
++      self.pendingHO = set()
++      self.pendPick = set()        # fbq: homeless requests not yet taken by the L2 (in the L1 -> L2 path / waiting for an XQ entry)
++      self.headReq, self.headSince, self.clock = None, 0, 0
++      self.rsLog = {}
++      self.retireLog = {}          # clock -> fused uops retired (set by uiCA)
++      self.atRetGrants = 0
++      self.arbCnt, self.slotEnd, self.slots, self.slotsExpired = 0, {}, 0, 0
++      self.reg, self.regPushed, self.regGrants, self.regCnt = None, 0, 0, 0
++      self.freeCycles = {'slot': 0, 'free_bound': 0, 'free_unbound': 0, 'cyc_free_and_backlog': 0, 'cyc_free': 0}
++      self.steals = 0
+       self.fillPending = []        # claim6: heap (l2Data, seq, req) of overflowed L1-bound lines, until data in L2
+       self.toL2 = []               # heap (atL2, seq, req): requests on their way to the L2
+       self.xq = []                 # heap (l2Data, seq, req): XQ entries in use
+@@ -232,6 +307,8 @@ class MemSystem:
+       r.level = 'L2' if inL2 else ('LLC' if self.LLC.lookup(r.line) else 'MEM')
+       self.reqs.append(r)
+       self.inflight[r.line] = r
++      if self.cfg['prqMode'] == 'fbq':
++         return self._missQ(r, t)
+       if self.stalled and not (self.cfg['prqMode'] == 'replay' and len(self.fb) < self.cfg['nFB']):
+          self.stalled.append(r)                            # in order behind older stalled misses
+       elif len(self.fb) < self.cfg['nFB'] and not (self.cfg['fbArb'] == 'old' and self.fbWait):
+@@ -281,7 +358,8 @@ class MemSystem:
+       """fill in the times that are known now (called on every event of r); resolve r when they are"""
+       c = self.cfg
+       if r.toL1 and r.l1Data is None and r.l2Data is not None and r.fbGrant is not None:
+-         r.l1Data = max(r.l2Data, r.fbGrant) + c['l2ToL1']
++         g = r.fbGrant + (c['l2Pipe'] if c['prqMode'] == 'fbq' and r.path == 'overflow' else 0)
++         r.l1Data = max(r.l2Data, g) + c['l2ToL1']          # fbq: the freed FB's request must reach the L2 first
+          r.fbRelease = r.l1Data
+          self.L1.insert(r.line)
+          for m in r.merged:
+@@ -307,6 +385,8 @@ class MemSystem:
+       self.fb = [r for r in self.fb if r.fbRelease is None or r.fbRelease > clock]     # FB holds that ended
+       if c['prqMode'] == 'replay':
+          self._replay(clock, nFb - len(self.fb))
++      if c['prqMode'] == 'fbq':
++         self._tickQ(clock)
+       if c['prqRelease'] == 'data':                                                      # lines handed to an FB
+          self.prq = {r for r in self.prq if r.fbGrant is None or r.l2Data is None or max(r.fbGrant, r.l2Data) > clock}
+       while self.xq and self.xq[0][0] <= clock:                                          # data back in L2
+@@ -330,7 +410,7 @@ class MemSystem:
+          self.outstanding += 1                                                           # offcore request sent
+          r.atXQ = clock
+          r.l2Data = clock + (c['llcLat'] if r.level.startswith('LLC') else
+-                             c['memLat'] + self.rng.randint(-c['memLatJitter'], c['memLatJitter']))
++                             self._memLat())
+          self.seq += 1
+          heapq.heappush(self.xq, (r.l2Data, self.seq, r))
+          self._fillL2(r.line)
+@@ -344,16 +424,34 @@ class MemSystem:
+          self._grantWaiters(clock)
+ 
+    def endCycle(self, clock):
++      if self.cfg['prqMode'] == 'fbq':
++         fc = self.freeCycles
++         for j in self.fbFree:
++            fc['slot' if j in self.slotEnd else ('free_bound' if self.fbq[j] else 'free_unbound')] += 1
++         if self.fbFree and any(self.fbq): fc['cyc_free_and_backlog'] += 1
++         if self.fbFree: fc['cyc_free'] += 1
+       if self.cfg['fbArb'] == 'new' and self.cfg['prqMode'] != 'replay':
+          self._grantWaiters(clock)
+       for line in [l for l, r in self.inflight.items()
+                    if (r.l1Data if r.toL1 else r.l2Data) is not None and (r.l1Data if r.toL1 else r.l2Data) <= clock]:
+          del self.inflight[line]
+-      self.samples[clock] = (len(self.fb), len(self.fbWait) + len(self.stalled) + len(self.blocked) + len(self.replays), len(self.xq), self.outstanding, len(self.prq),
++      nres = 0 if self.cfg['fbqArbVisible'] else sum(1 for j in self.slotEnd if j in self.fbFree)
++      self.samples[clock] = (len(self.fb) + nres, len(self.fbWait) + len(self.stalled) + len(self.blocked) + len(self.replays), len(self.xq), self.outstanding, len(self.prq),
+                              sum(1 for r in self.fb if r.path == 'overflow'), len(self.replays), len(self.blocked) + len(self.stalled),
+-                             len(self.blocked) + sum(1 for x in self.replays if x[2].path == 'overflow'))   # x[8]: homeless (went through the PRQ, no FB yet; in-flight replays included) = fb_full signal
++                             len(self.blocked) + sum(1 for x in self.replays if x[2].path == 'overflow'),
++                             sum(len(q) for q in self.fbq) + len(self.stalled), len(self.pendPick), self.reg is not None)   # x[9]: fbq bound requests; x[8]: homeless (went through the PRQ, no FB yet; in-flight replays included) = fb_full signal
++
++   def _memLat(self):
++      c = self.cfg
++      if c['memLatDist'] == 'uniform':
++         return c['memLat'] + self.rng.randint(-c['memLatJitter'], c['memLatJitter'])
++      m, sd = c['memLat'] - c['memLatMin'], c['memLatSd']
++      return c['memLatMin'] + int(round(self.rng.gammavariate((m / sd) ** 2, sd * sd / m)))
+ 
+    def _picked(self, r):
++      self.pendPick.discard(r)
++      if self.cfg['prqMode'] == 'fbq' and self.cfg['fbqT1NoFB'] and not r.toL1 and r.path == 'overflow' and r.fbId is None:
++         self._resolve(r, None, (r.atXQ if r.atXQ is not None else r.l2Data) + 1)   # homeless t1 done when the L2 takes it
+       """the L2 has taken the request (L2 hit, or an XQ entry); claim6: its PRQ entry is freed and, for an
+       L1-bound line, the L2 will ask for an FB once the data is in L2"""
+       if self.cfg['prqMode'] in ('claim6', 'replay') and r.path == 'overflow':
+@@ -390,6 +488,223 @@ class MemSystem:
+             else:
+                self.stalled.appendleft(r)
+ 
++   # --- designS 'fbq' ------------------------------------------------------------------------------
++   def _missQ(self, r, t):
++      c = self.cfg
++      if self.fbFree and not self.stalled:
++         r.path, r.adm = 'direct', t
++         self._send(r, t)
++         self._grantQ(r, self.fbFree.pop(0), t)
++         return
++      if c['fbqReg']:
++         old, self.reg = self.reg, r
++         if old is not None:
++            self.regPushed += 1
++            self._homeless(old, t)
++         return
++      self._homeless(r, t)
++
++   def _homeless(self, r, t):
++      c = self.cfg
++      j = self._link(r)
++      if c['fbqNewWins'] and self.pendingHO and not self.stalled:
++         k = min(self.pendingHO)
++         self.pendingHO.discard(k)
++         r.path, r.adm = 'direct', t
++         self._send(r, t)
++         self._grantQ(r, k, t)
++         return
++      if c['fbqT1NoFB'] and not r.toL1 and not self.stalled:
++         r.path, r.adm = 'overflow', t                     # homeless t1: L2 prefetch, no FB ever
++         self.pendPick.add(r)
++         if r.level != 'L2':
++            r.level += '*'
++         self._send(r, t)
++         return
++      if j is None or self.stalled:
++         self.stalled.append(r)                            # all FB queues at the cap: not sent, waits in order
++         return
++      self._bind(r, j, t)
++
++   def _bind(self, r, j, t):
++      r.path, r.adm, r.fbId = 'overflow', t, j
++      self.fbq[j].append(r)
++      self.pendPick.add(r)
++      if r.level != 'L2':
++         r.level += '*'
++      self._send(r, t)
++
++   def _link(self, r):
++      c = self.cfg; nf = c['nFB']; cap = c['fbqCap']
++      ok = [j for j in range(nf) if not cap or len(self.fbq[j]) < cap]
++      if not ok:
++         return None
++      m = c['fbqLink']
++      if m == 'hash':
++         j = (r.line ^ (r.line >> 4)) % nf
++         if j in ok:
++            return j
++         return ok[0]
++      if m == 'random':
++         return self.rng.choice(ok)
++      if m == 'rr':
++         for k in range(nf):
++            j = (self.rrPtr + k) % nf
++            if j in ok:
++               self.rrPtr = (j + 1) % nf
++               return j
++      if m == 'least':
++         return min(ok, key=lambda j: (len(self.fbq[j]), self.fbOcc[j].fbGrant if self.fbOcc[j] else -1))
++      if m == 'oldest':                                   # the FB allocated longest ago (FB allocation-age order)
++         return min(ok, key=lambda j: self.fbOcc[j].fbGrant if self.fbOcc[j] else -1)
++      if m == 'oldestFree':                               # the oldest-allocated FB nobody is bound to yet, else random
++         fr = [j for j in ok if not self.fbq[j]]
++         if fr:
++            return min(fr, key=lambda j: self.fbOcc[j].fbGrant if self.fbOcc[j] else -1)
++         return self.rng.choice(ok)
++      if m == 'randomFree':                               # a random FB nobody is bound to yet, else random
++         fr = [j for j in ok if not self.fbq[j]]
++         return self.rng.choice(fr or ok)
++      raise ValueError(m)
++
++   def _atRet(self):
++      rob = self.rob
++      if rob is None or not rob.uops:
++         return None
++      if self.cfg['fbqAtRet'] in (2, 4) and not rob.isFull():
++         return None
++      head = rob.uops[0]
++      for u in head.getUnfusedUops():
++         req = getattr(u, 'memReq', None)
++         if req is not None and req.path == 'overflow' and req.fbGrant is None and req.fbId is not None:
++            if self.headReq is not req:
++               self.headReq, self.headSince = req, self.clock
++            if self.clock - self.headSince >= self.cfg['fbqAtRetWait']:
++               return req
++            return None
++      return None
++
++   def _grantQ(self, r, j, g):
++      r.fbId = j
++      self.fbOcc[j] = r
++      self._grant(r, g)
++
++   def _tickQ(self, clock):
++      c = self.cfg
++      self.clock = clock
++      gone = [j for j, r in enumerate(self.fbOcc) if r is not None and r.fbRelease is not None and r.fbRelease <= clock]
++      for j in gone:
++         self.fbOcc[j] = None
++         self.seq += 1
++         heapq.heappush(self.handoffs, (clock + c['fbqHandoff'], self.seq, j))
++         if self.fbq[j]:
++            self.pendingHO.add(j)
++      if self.reg is not None and self.fbFree:            # register takes a free FB
++         r, self.reg = self.reg, None
++         r.path, r.adm = 'direct', clock; self._send(r, clock); self._grantQ(r, self.fbFree.pop(0), clock)
++      ar = self._atRet() if c['fbqAtRet'] else None
++      if ar is not None and self.fbFree:
++         self.fbq[ar.fbId].remove(ar); self.atRetGrants += 1
++         self._grantQ(ar, self.fbFree.pop(0), clock); ar = None
++      while self.handoffs and self.handoffs[0][0] <= clock:
++         j = heapq.heappop(self.handoffs)[2]
++         if self.fbq[j] and j not in self.pendingHO:
++            continue                                         # a new miss took it meanwhile
++         self.pendingHO.discard(j)
++         q = self.fbq[j]
++         r = None
++         if c['fbqRegN'] and q:
++            self.regCnt += 1
++         if self.reg is not None and (not c['fbqRegN'] or not q or self.regCnt >= c['fbqRegN']):
++            if q: self.regCnt = 0
++            r, self.reg = self.reg, None
++            r.path, r.adm = 'direct', clock; self._send(r, clock); self._grantQ(r, j, clock)
++            self.regGrants += 1
++            continue
++         if c['fbqArbN'] and (q or c['fbqArbCount'] == 'all'):
++            self.arbCnt += 1
++            if self.arbCnt % c['fbqArbN'] == 0:            # demand slot: FB offered to the L1 miss pipeline
++               self.fbFree.append(j)
++               self.slotEnd[j] = clock + c['fbqArbT']
++               self.freeSince[j] = clock
++               self.slots += 1
++               continue
++         if ar is not None and ar.fbGrant is not None:
++            ar = None                                        # it just got its own FB
++         if ar is not None and c['fbqAtRet'] in (1, 2):
++            r = ar; self.fbq[ar.fbId].remove(ar); ar = None; self.atRetGrants += 1
++         if q and c['fbqReady']:
++            rd = [x for x in q if x.l2Data is not None and x.l2Data <= clock]
++            if rd:
++               r = rd[0]; q.remove(r)
++         if r is None and q and c['fbqHomelessMax'] and sum(1 for x in self.fbOcc if x is not None and x.path == 'overflow') >= c['fbqHomelessMax']:
++            q = ()                                           # homeless share of the FBs at its limit: FB left for a new miss
++         if r is None and q:
++            r = q.popleft()
++         if r is None and c['fbqSteal']:
++            best = None
++            for k in range(c['nFB']):
++               if self.fbq[k] and (best is None or self.fbq[k][0].t < self.fbq[best][0].t):
++                  best = k
++            if best is not None:
++               r = self.fbq[best].popleft()
++         if r is not None:
++            self._grantQ(r, j, clock)
++         elif ar is not None and c['fbqAtRet'] == 3:       # an FB nobody is bound to: the ROB-head t0 takes it
++            self.fbq[ar.fbId].remove(ar); self.atRetGrants += 1
++            self._grantQ(ar, j, clock); ar = None
++         else:
++            self.fbFree.append(j)
++            self.freeSince[j] = clock
++      if self.slotEnd:                                     # demand slots that no new miss used: to the bound request
++         for j in list(self.slotEnd):
++            if j not in self.fbFree:
++               del self.slotEnd[j]                         # taken by a new miss
++            elif self.slotEnd[j] <= clock:
++               del self.slotEnd[j]
++               if self.fbq[j]:
++                  self.fbFree.remove(j); self.slotsExpired += 1
++                  self._grantQ(self.fbq[j].popleft(), j, clock)
++      if c['fbqHomelessMax']:                              # a free FB whose bound requests were held back by the limit
++         nh = sum(1 for x in self.fbOcc if x is not None and x.path == 'overflow')
++         for j in list(self.fbFree):
++            if nh >= c['fbqHomelessMax']:
++               break
++            if self.fbq[j]:
++               self.fbFree.remove(j)
++               self._grantQ(self.fbq[j].popleft(), j, clock)
++               nh += 1
++      D = c['fbqStealDelay']
++      if D >= 0:
++         for j in list(self.fbFree):
++            if clock - self.freeSince.get(j, clock) < D:
++               continue
++            best = None
++            for k in range(c['nFB']):
++               for x in self.fbq[k]:
++                  if c['fbqStealReady'] and not (x.l2Data is not None and x.l2Data <= clock):
++                     continue
++                  if best is None or (x.rnd, x.t) < (best.rnd, best.t):
++                     best = x
++                  if not c['fbqStealReady']:
++                     break                                 # only the head of each FB's queue
++            if best is None:
++               break
++            self.fbFree.remove(j)
++            self.steals += 1
++            self.fbq[best.fbId].remove(best)
++            self._grantQ(best, j, clock)
++      while self.stalled:                                  # capped: stalled misses, in order
++         r = self.stalled[0]
++         if self.fbFree:
++            self.stalled.popleft(); r.path, r.adm = 'direct', clock; self._send(r, clock)
++            self._grantQ(r, self.fbFree.pop(0), clock)
++            continue
++         j = self._link(r)
++         if j is None:
++            break
++         self.stalled.popleft(); self._bind(r, j, clock)
++
+    def _admitStalledToPRQ(self, clock):
+       while self.stalled and len(self.prq) < self.cfg['nPRQ'] and len(self.fb) >= self.cfg['nFB']:
+          self._overflow(self.stalled.popleft(), clock)
+@@ -433,18 +748,36 @@ class MemSystem:
+       a['blocked_mean'] = sum(x[7] for x in s) / n
+       # cf. l1d_pend_miss.fb_full (one yes/no signal, event 0x48/0x2): on while some uop is blocked for want of an FB
+       # (a woken uop whose replay is on its way is not blocked); _periods = its off -> on transitions (cmask 1, edge)
+-      a['fb_sig_frac'] = sum(1 for x in s if x[8] > 0) / n
+-      a['fb_sig_periods_per_cycle'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[8] > 0 and x0[8] == 0) / n
++      sig = {'allTaken': lambda x: x[0] >= nf, 'homeless': lambda x: x[8] > 0, 'reg': lambda x: x[11]}[self.cfg['fbSignal']]
++      a['fb_sig_frac'] = sum(1 for x in s if sig(x)) / n
++      a['fb_sig_periods_per_cycle'] = sum(1 for x0, x1 in zip(s, s[1:]) if sig(x1) and not sig(x0)) / n
++      a['steals'] = self.steals
++      a['reg_pushed'], a['reg_grants'] = self.regPushed, self.regGrants
++      a['allTaken_frac'] = sum(1 for x in s if x[0] >= nf) / n
++      a['allTaken_periods_per_cycle'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[0] >= nf and not x0[0] >= nf) / n
++      rl = [v for k, v in self.retireLog.items() if t0 <= k <= t1]
++      rs = [v for k, v in self.rsLog.items() if t0 <= k <= t1]
++      a['rs_empty_frac'] = sum(1 for v in rs if v[0] == 0) / max(1, len(rs))
++      a['rob_full_frac'] = sum(1 for v in rs if v[1]) / max(1, len(rs))
++      a['retire_cycle_frac'] = sum(1 for v in rl if v) / max(1, len(rl))
++      a['atRetGrants'] = self.atRetGrants
++      for nm, f in (('sigPick', lambda x: x[10] > 0), ('sigAll', lambda x: x[0] >= nf)):
++         a[nm] = sum(1 for x in s if f(x)) / n
++         a[nm + '_per'] = sum(1 for x0, x1 in zip(s, s[1:]) if f(x1) and not f(x0)) / n
++      a['homeless_mean'] = sum(x[9] for x in s) / n
++      a['homeless_max'] = max(x[9] for x in s)
++      a['stalled_frac'] = sum(1 for r in self.reqs if firstRnd <= r.rnd <= lastRnd and r.adm is not None and r.adm > r.t) / max(1, sum(1 for r in self.reqs if firstRnd <= r.rnd <= lastRnd))
+       miss = [r for r in self.reqs if firstRnd <= r.rnd <= lastRnd and r.l2Data is not None
+               and not r.level.startswith('L2') and r.level != 'drop']
+       a['W'] = sum(r.l2Data - r.atXQ for r in miss) / max(1, len(miss))
+       for k in sorted({e[1] for e in ev}):
+          for lvl in sorted({e[2] for e in ev if e[1] == k}):
+             out['per_iter'][f'{k}_{lvl}'] = sum(1 for e in ev if e[1] == k and e[2] == lvl) / nIter
+-         rk = [r for r in self.reqs if r.kind == k and firstRnd <= r.rnd <= lastRnd and r.fbRelease is not None]
++         rk = [r for r in self.reqs if r.kind == k and firstRnd <= r.rnd <= lastRnd and (r.fbRelease is not None or
++               (r.path == 'overflow' and r.fbId is None and r.done is not None and self.cfg['fbqT1NoFB']))]
+          if rk:
+             d, o = [r for r in rk if r.path == 'direct'], [r for r in rk if r.path == 'overflow']
+-            hold = lambda r: r.fbRelease - r.fbGrant
++            hold = lambda r: r.fbRelease - r.fbGrant if r.fbGrant is not None else 0
+             a[f'{k}_p'] = len(o) / len(rk)
+             st = [r for r in rk if r.adm > r.t]
+             a[f'{k}_stall_share'] = len(st) / len(rk)          # found FBs and PRQ full (not sent, uop not complete)
+@@ -452,10 +785,19 @@ class MemSystem:
+             a[f'{k}_H'] = sum(map(hold, rk)) / len(rk)
+             a[f'{k}_H_d'] = sum(map(hold, d)) / max(1, len(d))
+             a[f'{k}_H_o'] = sum(map(hold, o)) / max(1, len(o))
+-            a[f'{k}_k'] = sum(r.fbGrant - r.adm for r in o) / max(1, len(o))
++            a[f'{k}_k'] = sum(r.fbGrant - r.adm for r in o if r.fbGrant is not None) / max(1, len(o))
+             # overflowed requests whose FB grant (replay) reaches the L2 after the data: cf. l2_rqsts.swpf_hit
+             a[f'{k}_tries'] = sum(r.tries for r in o) / max(1, len(o))   # failed replays per overflowed miss
+-            a[f'{k}_late'] = sum(1 for r in o if r.l2Data <= r.fbGrant + self.cfg['l2Pipe']) / len(rk)
++            a[f'{k}_late'] = sum(1 for r in o if r.fbGrant is not None and r.l2Data is not None and r.l2Data <= r.fbGrant + self.cfg['l2Pipe']) / len(rk)
++            a['arb_slots'], a['arb_slots_expired'] = self.slots, self.slotsExpired
++            a['free_cycles'] = dict(self.freeCycles)
++            L = [r.done - r.t + self.cfg['latOff'] for r in rk if r.done is not None]
++            a[f'{k}_lat_list'] = L
++            ts = sorted(r.t for r in rk)
++            gaps = sorted(b - a_ for a_, b in zip(ts, ts[1:]))
++            if gaps:
++               ng = len(gaps)
++               a[f'{k}_gap'] = {'mean': sum(gaps) / ng, 'p50': gaps[ng // 2], 'p90': gaps[int(.9 * ng)], 'p99': gaps[int(.99 * ng)], 'le4': sum(1 for x in gaps if x <= 4) / ng}
+       return out
+ 
+ 
