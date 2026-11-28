@@ -371,15 +371,28 @@ static inline uint64_t mix64(uint64_t x) {
         GET_LOOKAHEAD_IDX(idx_lookahead, i, state_var);                            \
         _mm_prefetch((const char*)&t->buffer[idx_lookahead * 8], _MM_HINT_T1);     \
         PADCODE }
+#define DPAD16() DPAD8(); DPAD8()
+#define DPAD32() DPAD16(); DPAD16()
+#define DPAD64() DPAD32(); DPAD32()
 #define DPAD_DISPATCH(LOOP)                                                        \
     switch (t->pad) {                                                              \
-        case 0:  LOOP()                              break;                        \
-        case 8:  LOOP(DPAD8();)                      break;                        \
-        case 16: LOOP(DPAD8(); DPAD8();)             break;                        \
-        case 24: LOOP(DPAD8(); DPAD8(); DPAD8();)    break;                        \
-        case 32: LOOP(DPAD8(); DPAD8(); DPAD8(); DPAD8();) break;                  \
-        case 48: LOOP(DPAD8(); DPAD8(); DPAD8(); DPAD8(); DPAD8(); DPAD8();) break; \
-        default: fprintf(stderr, "-pad must be 0, 8, 16, 24, 32 or 48\n"); exit(1); \
+        case 0:   LOOP()                                         break;            \
+        case 8:   LOOP(DPAD8();)                                 break;            \
+        case 16:  LOOP(DPAD16();)                                break;            \
+        case 24:  LOOP(DPAD16(); DPAD8();)                       break;            \
+        case 32:  LOOP(DPAD32();)                                break;            \
+        case 40:  LOOP(DPAD32(); DPAD8();)                       break;            \
+        case 48:  LOOP(DPAD32(); DPAD16();)                      break;            \
+        case 56:  LOOP(DPAD32(); DPAD16(); DPAD8();)             break;            \
+        case 64:  LOOP(DPAD64();)                                break;            \
+        case 72:  LOOP(DPAD64(); DPAD8();)                       break;            \
+        case 80:  LOOP(DPAD64(); DPAD16();)                      break;            \
+        case 88:  LOOP(DPAD64(); DPAD16(); DPAD8();)             break;            \
+        case 96:  LOOP(DPAD64(); DPAD32();)                      break;            \
+        case 104: LOOP(DPAD64(); DPAD32(); DPAD8();)             break;            \
+        case 112: LOOP(DPAD64(); DPAD32(); DPAD16();)            break;            \
+        case 120: LOOP(DPAD64(); DPAD32(); DPAD16(); DPAD8();)   break;            \
+        default: fprintf(stderr, "-pad must be a multiple of 8 in 0..120\n"); exit(1); \
     }
 #define PAD_DISPATCH(LOOP)                                                         \
     switch (t->pad) {                                                              \

@@ -22,6 +22,7 @@ from microArchConfigs import MicroArchConfig, MicroArchConfigs
 from utils import *
 from x64_lib import *
 import json
+import copy
 import memsys
 execstate = None # imported on demand (-state needs unicorn)
 
@@ -2201,7 +2202,9 @@ def runSimulation(disas, uArchConfig: MicroArchConfig, alignmentOffset, initPoli
             break
       if execution is not None:
          # the program has ended and everything it issued has retired
-         if frontEnd.done and allRetired(frontEnd.allGeneratedInstrInstances):
+         # (instances the front end generated but never issued, e.g. long nop runs decoded past the program end,
+         # are ignored once the IDQ is empty)
+         if frontEnd.done and not frontEnd.IDQ and allRetired(frontEnd.allGeneratedInstrInstances):
             break
          if maxCycles is not None and clock >= maxCycles:
             print('stopped after {} cycles (-maxCycles); the program had not finished'.format(clock))
@@ -2286,7 +2289,7 @@ def runSimulation(disas, uArchConfig: MicroArchConfig, alignmentOffset, initPoli
 
 def allRetired(instrInstances):
    for instrI in reversed(instrInstances):
-      if instrI.uops:
+      if instrI.uops and any(fUop.issued is not None for lamUop in instrI.uops for fUop in lamUop.getFusedUops()):
          return all(fUop.retired is not None for lamUop in instrI.uops for fUop in lamUop.getFusedUops())
    return True
 
@@ -2437,6 +2440,9 @@ def main():
    parser.add_argument('-memJson', help='With -state: write the memory-model statistics to this JSON file', nargs='?', const='mem.json')
    parser.add_argument('-state', help='Execution-driven simulation: JSON with the initial registers and memory contents (see execstate.py); '
                                       'the program runs from this state until it ends, and every memory access goes through the memory model')
+   parser.add_argument('-smt', help='Both hyperthreads of the core active (sibling not halted): the ROB, load buffer, store buffer '
+                       'and IDQ are statically split in half (Golden Cove; Chips and Cheese SMT table; measured on Xeon Max: '
+                       'PEBS window in lines doubles with the sibling offline, tests/results/xmax/logs/smtoff_*)', action='store_true')
    parser.add_argument('-maxCycles', help='With -state: stop the simulation after this many cycles', type=int, default=None)
    parser.add_argument('-json', help='JSON output', nargs='?', const='result.json')
    parser.add_argument('-depGraph', help='Output the dependency graph; the format is determined by the filename extension', nargs='?', const='dep.svg')
@@ -2488,6 +2494,10 @@ def main():
       exit(0)
 
    uArchConfig = MicroArchConfigs[args.arch]
+   if args.smt:
+      uArchConfig = copy.deepcopy(uArchConfig)
+      for k in ('RBWidth', 'LBWidth', 'SBWidth', 'IDQWidth'):
+         setattr(uArchConfig, k, getattr(uArchConfig, k) // 2)
    disas = xed.disasFile(args.filename, chip=uArchConfig.XEDName, raw=args.raw, useIACAMarkers=args.iacaMarkers)
    if args.alignmentOffset == 'all':
       if args.TPonly or args.trace or args.graph or args.depGraph or args.json:

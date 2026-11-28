@@ -35,5 +35,68 @@ out['pfo_t0_misses'][48] = {'logs': ['pend_t0_p48_1x1', 'fbfull_t0_p48_1x1'],
     'fb_full_frac': r[1]['l1d_pend_miss.fb_full'] / r[1]['cycles'],
     'p_hwpf': sum(x['l2_rqsts.hwpf_miss'] / k for x, k in zip(r, n)) / 2,
     'l1d_pend_miss_pending_per_cycle': r[0]['l1d_pend_miss.pending'] / r[0]['cycles']}
+# pad sweep (native/sweep_pad.sh, bw_roi rebuilt 2026-11-23 with pads 0..120): prefetch-only t0 and t1 over 1 GiB of
+# HBM; per point an occupancy run (sw_pfo_*) and a hint-path run (sw_pfohint_*). Loop start offsets from objdump.
+OFF = {'t0': {0: 32, 8: 37, 16: 5, 24: 5, 32: 33, 40: 29, 48: 57, 56: 53, 64: 17, 72: 13, 80: 41, 88: 37, 96: 1,
+              104: 61, 112: 25, 120: 21},
+       't1': {0: 56, 8: 61, 16: 29, 24: 29, 32: 57, 40: 53, 48: 17, 56: 13, 64: 41, 72: 37, 80: 1, 88: 61, 96: 25,
+              104: 21, 112: 49, 120: 45}}
+out['pfo_sweep'] = {}
+for h in ('t0', 't1'):
+    sw = 'sw_prefetch_access.t0' if h == 't0' else 'sw_prefetch_access.t1_t2'
+    out['pfo_sweep'][h] = {}
+    for pad in range(0, 121, 8):
+        occ, hint = f'sw_pfo_{h}_p{pad}_1x1', f'sw_pfohint_{h}_p{pad}_1x1'
+        a, b = perf(occ), perf(hint); n = a['offcore_requests.data_rd']
+        out['pfo_sweep'][h][pad] = {'logs': [occ, hint], 'alignmentOffset': OFF[h][pad], 'cycles_per_line': a['cycles'] / n,
+            'U': a['offcore_requests_outstanding.data_rd'] / a['cycles'], 'W': a['offcore_requests_outstanding.data_rd'] / n,
+            'fb_full_frac': a['l1d_pend_miss.fb_full'] / a['cycles'], 'xq_full_frac': a['xq.full_cycles'] / a['cycles'],
+            'p_hwpf': b['l2_rqsts.hwpf_miss'] / b[sw], 'swpf': b['l2_rqsts.swpf_miss'] / b[sw],
+            'l1_fills_per_prefetch': b['l1d.replacement'] / b[sw]}
+# replay evidence (2026-11-24, t0 prefetch-only 1x1): swref_* = L2 lookups (references = true misses + replays that
+# find the line in L2 = swpf_hit); fbper_* = waiting-for-FB signal (event 0x48/0x2): cycles on, rising edges, cmask=2
+out['pfo_t0_replay'] = {}
+for pad in (0, 48, 120):
+    a, b = perf(f'swref_t0_p{pad}_1x1'), perf(f'fbper_t0_p{pad}_1x1'); n, m = a['sw_prefetch_access.t0'], b['sw_prefetch_access.t0']
+    out['pfo_t0_replay'][pad] = {'logs': [f'swref_t0_p{pad}_1x1', f'fbper_t0_p{pad}_1x1'],
+        'swpf_hit': a['l2_rqsts.swpf_hit'] / n, 'references': a['l2_rqsts.references'] / n,
+        'fb_full_frac': b['l1d_pend_miss.fb_full'] / b['cycles'], 'fb_full_periods': b['l1d_pend_miss.fb_full_periods'] / m,
+        'fb_full_ge2_frac': b['fbfull_ge2'] / b['cycles']}
+# NOP-pad sweep (2026-11-25, lfb_rules/sweep_pad_nop.sh, bw_roi_nop): -pad N single-byte nops instead of N dependent
+# adds (more ROB entries per line without the 4/cycle rename-exec limit of the adds); SMT on as above.
+OFFNOP = {'t0': {0: 0, 8: 29, 16: 45, 24: 53, 32: 53, 40: 45, 48: 29, 56: 5, 64: 37, 72: 61, 80: 13, 88: 21, 96: 21,
+                 104: 9, 112: 53, 120: 25},
+          't1': {0: 60, 8: 25, 16: 41, 24: 49, 32: 49, 40: 41, 48: 25, 56: 1, 64: 33, 72: 57, 80: 9, 88: 17, 96: 17,
+                 104: 5, 112: 49, 120: 21}}
+out['pfo_sweep_nop'] = {}
+for h in ('t0', 't1'):
+    sw = 'sw_prefetch_access.t0' if h == 't0' else 'sw_prefetch_access.t1_t2'
+    out['pfo_sweep_nop'][h] = {}
+    for pad in range(0, 121, 8):
+        occ, hint = f'nop_sw_pfo_{h}_p{pad}_1x1', f'nop_sw_pfohint_{h}_p{pad}_1x1'
+        a, b = perf(occ), perf(hint); n = a['offcore_requests.data_rd']
+        out['pfo_sweep_nop'][h][pad] = {'logs': [occ, hint], 'alignmentOffset': OFFNOP[h][pad], 'cycles_per_line': a['cycles'] / n,
+            'U': a['offcore_requests_outstanding.data_rd'] / a['cycles'], 'W': a['offcore_requests_outstanding.data_rd'] / n,
+            'fb_full_frac': a['l1d_pend_miss.fb_full'] / a['cycles'], 'xq_full_frac': a['xq.full_cycles'] / a['cycles'],
+            'p_hwpf': b['l2_rqsts.hwpf_miss'] / b[sw], 'swpf': b['l2_rqsts.swpf_miss'] / b[sw],
+            'l1_fills_per_prefetch': b['l1d.replacement'] / b[sw]}
+# SMT off (2026-11-25): sibling hyperthread cpu64 offline, so the core runs one thread with the full ROB/LB/SB
+# (topdown.slots_p = 6.0/cycle). All other truth above was measured with the sibling polling (never halted:
+# cpu_clk_unhalted.one_thread_active = 0, slots_p = 3.2/cycle), i.e. SMT-partitioned structures -> uiCA -smt.
+# PEBS: prefetch dispatch -> completion latency samples (pebs.sh).
+def lat(tag):
+    w = sorted(int(x) for x in open(f'{L}/{tag}.lat') if x.strip().isdigit()); n = len(w)
+    return {'mean': sum(w) / n, 'p50': w[n // 2], 'p90': w[int(.9 * n)], 'p99': w[int(.99 * n)], 'le8': sum(x <= 8 for x in w) / n, 'samples': n}
+out['pfo_smtoff'] = {'t0': {}}
+for pad in (0, 16):
+    a, b = perf(f'smtoff_occ_t0_p{pad}_1x1'), perf(f'smtoff_hint_t0_p{pad}_1x1'); n = a['offcore_requests.data_rd']
+    out['pfo_smtoff']['t0'][pad] = {'logs': [f'smtoff_occ_t0_p{pad}_1x1', f'smtoff_hint_t0_p{pad}_1x1', f'pebs_smtoff_t0_p{pad}'],
+        'alignmentOffset': OFF['t0'][pad], 'cycles_per_line': a['cycles'] / n,
+        'U': a['offcore_requests_outstanding.data_rd'] / a['cycles'], 'W': a['offcore_requests_outstanding.data_rd'] / n,
+        'fb_full_frac': a['l1d_pend_miss.fb_full'] / a['cycles'], 'xq_full_frac': a['xq.full_cycles'] / a['cycles'],
+        'p_hwpf': b['l2_rqsts.hwpf_miss'] / b['sw_prefetch_access.t0'], 'swpf_hit': b['l2_rqsts.swpf_hit'] / b['sw_prefetch_access.t0'],
+        'fb_full_periods': b['l1d_pend_miss.fb_full_periods'] / b['sw_prefetch_access.t0'], 'pebs': lat(f'pebs_smtoff_t0_p{pad}')}
+out['pebs_smton'] = {'t0': {0: lat('pebs_t0_p0'), 16: lat('pebs_t0_p16')}}
 json.dump(out, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ground_truth.json'), 'w'), indent=1)
-print(json.dumps({k: {p: round(v['cycles_per_line'], 2) for p, v in d.items()} for k, d in out.items() if k != '_doc'}))
+print(json.dumps({k: {p: round(v['cycles_per_line'], 2) for p, v in d.items()} for k, d in out.items() if k not in ('_doc', 'pfo_sweep', 'pfo_t0_replay', 'pfo_smtoff', 'pebs_smton', 'pfo_sweep_nop')}))
+print(json.dumps({h: {p: round(v['cycles_per_line'], 1) for p, v in d.items()} for h, d in out['pfo_sweep'].items()}))

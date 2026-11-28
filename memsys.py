@@ -11,12 +11,22 @@ Request path of an L1 miss (times in core cycles):
     dispatch t -- FB free? --yes--> takes an FB ("direct"; cf. l2_rqsts.swpf_miss / a demand miss)
          |                          the request reaches the L2 at t + l2Pipe
          no
-         +--> fewer than nOverflow overflowed requests out? --yes--> the request goes out without an FB
-         |    ("overflow"; sent as an L2 hardware prefetch, cf. l2_rqsts.hwpf_miss) and reaches the L2 at
-         |    t + l2Pipe; the uop waits in the core for an FB. An overflowed request counts as out until its
-         |    data is back in L2.
-         +--no--> "wait": the uop waits for an FB without sending anything; once granted, it continues as a
-              direct request from the grant (its request leaves then; cf. l2_rqsts.swpf_miss)
+         +--> free prefetch-request-queue entry (PRQ, nPRQ; address only, no data: "homeless" requests)?
+         |    --yes--> takes it; the request goes out without an FB ("overflow"; sent as an L2 hardware
+         |    prefetch, cf. l2_rqsts.hwpf_miss), reaches the L2 at t + l2Pipe; the request takes an FB later
+         |    (FIFO with the other homeless ones); the prefetch uop completes at that FB grant (ovfComplete
+         |    'fb') or right away ('prq')
+         +--no--> "stall": nothing is sent and the uop does not complete (the ROB cannot retire past it);
+              stalled misses wait in order and are admitted as soon as an FB (-> direct) or a PRQ entry
+              (-> overflow) frees, whichever comes first
+    PRQ release (prqRelease): 'grant' = when the request gets its FB (homeless until then; patent claims 7/17);
+              'data' = when its line is handed to an FB (it has its FB and the data is in L2).
+    Sources: Qualcomm patent US9934149 ("Prefetch mechanism for servicing demand miss": a miss without a free FB
+    goes to L2 at once from a PRQ that holds addresses only, and takes an FB when one frees; not Intel's design);
+    Intel's E-core (Gracemont) prefetch MSR has an "L1_HOMELESS_THRESHOLD". What happens when both FBs and
+    PRQ are full is not in the patent (assumed: stall).
+    A stalled uop was dispatched once (measured: 1.01-1.02 load-port uops per prefetcht0) and waits in its load
+    buffer / ROB entry, not in the scheduler.
     at the L2: hit -> data in L2 at once; miss -> needs an XQ entry (nXQ), waits in order while all are taken
               (an overflowed prefetcht1/t2 that finds the XQ full is dropped instead, if dropT2OnXQFull);
               the entry is held until the data is back in L2: llcLat (LLC hit) or memLat (memory) later
@@ -28,17 +38,18 @@ FB hold (release time):
     overflow  ld/t0: until the data is in L1 (>= grant + l2ToL1).   t1/t2: t2OverflowHold cycles after the grant.
 FB arbitration (fbArb): 'old' = waiting requests take free FBs first (oldest first), at the start of a cycle;
     'new' = requests dispatched in a cycle take free FBs first, waiting ones get what is left at its end.
-Uop completion: a prefetch completes 1 cycle after it has its FB (direct: right at dispatch); a load when its
-    data is in L1. An access to a line already in flight merges with it (level FB).
+Uop completion: a prefetch completes 1 cycle after it takes an FB (or its PRQ entry, ovfComplete 'prq'); a load when its data is in
+    L1. An access to a line already in flight merges with it (level FB).
 
-Statistics (summary): per kind (ld, pft0, pft1, ...): p = overflow share of its misses, H_d / H_o / H_w = FB hold of
-direct / overflowed / waited misses, H = mean hold, k / k_w = time an overflowed / waited uop waits for its FB; per cycle: fb_full (all
-FBs taken), fb_wait (some uop waiting for an FB; cf. l1d_pend_miss.fb_full), xq_full (all XQ entries taken; cf.
-xq.full_cycles), U = mean L2 misses outstanding from L2 arrival until the data is back (cf.
+Statistics (summary): per kind (ld, pft0, pft1, ...): p = overflow share of its misses, H_d / H_o = FB hold of
+direct / overflowed misses, H = mean hold, k = time an overflowed request waits for its FB after taking its PRQ entry,
+stall_share / s = share of misses that stalled and their mean stall; per cycle: fb_full (all FBs taken), fb_wait
+(some request waiting for an FB or stalled; cf. l1d_pend_miss.fb_full), prq_mean / prq_full, xq_full (all XQ entries taken; cf.
+xq.full_cycles), U = mean L2 misses outstanding from their XQ entry (offcore request) until the data is back (cf.
 offcore_requests_outstanding.data_rd), W = their mean time.
 Caches are set-associative LRU; the LLC is non-inclusive (L2 victims go to the LLC). Stores are not modelled.
 """
-import heapq
+import heapq, random
 from collections import OrderedDict, deque
 
 LINE = 64
@@ -52,12 +63,28 @@ PRESETS = {
       'L2Size': 2 << 20, 'L2Assoc': 16,
       'LLCSize': 112 << 20, 'LLCAssoc': 15, 'llcLat': 73,
       'memLat': 325,
+      'memLatJitter': 0,       # memory latency drawn uniformly from memLat +- memLatJitter per request (seeded: seed)
+      'seed': 1,
       'l2Pipe': 11,            # L1 miss -> request at the L2
       'l2ToL1': 11,            # data in L2 -> data in L1
       'nFB': 16,
       'nXQ': 36,               # L2 misses outstanding per core (prefetch-only t1 saturates at ~35, xq.full 92 %)
       'fbArb': 'old',
-      'nOverflow': 10**9,      # overflowed requests out at once (sent, data not yet back in L2)
+      'nPRQ': 16,              # PRQ entries (overflowed requests); fitted
+      'prqRelease': 'grant',   # 'grant' | 'data'
+      'prqMode': 'claim7',     # 'claim7': PRQ entry held until the request gets its FB (homeless FIFO in the core);
+                               # 'claim6': entry freed when the L2 picks the request up (L2 hit or XQ entry); the
+                               # L2 tracks t0 lines and asks for an FB when the data is in L2 (L2 -> L1 fill); the
+                               # prefetch uop completes when it takes its PRQ entry;
+                               # 'replay' (R): entry freed when the L2 picks the request up; the uop waits in the
+                               # core (FIFO with the other homeless ones) and is replayed into the next free FB, which
+                               # it holds until the line is in L1 (t0) / for t2OverflowHold (t1); the replay looks
+                               # up L2: a hit if the data is already there (cf. l2_rqsts.swpf_hit), else it merges
+                               # with the miss in flight (counted nowhere; cf. l2_rqsts.references)
+      'replayDelay': 4,        # 'replay': cycles from an FB freeing to the replayed uop reaching the FB (wake, pick,
+                               # load pipeline); a new miss that reaches the FB in that window takes the FB first
+      'ovfComplete': 'fb',     # an overflowed prefetch uop completes at its FB grant ('fb'; PEBS: t0 median
+                               # 218 cycles dispatch -> completion at pad 0) or when it takes its PRQ entry ('prq')
       't2DirectHold': 'l2',
       't2OverflowHold': 1,
       'dropT2OnXQFull': True,
@@ -94,7 +121,7 @@ class Cache:
 class Req:
    """One access. Once resolved, ready (data ready; loads) and done (earliest finish of the uop) are known."""
    __slots__ = ('rnd', 'kind', 'toL1', 'line', 't', 'path', 'level', 'fbGrant', 'fbRelease', 'atL2', 'l2Data',
-                'l1Data', 'ready', 'done', 'resolved', 'merged')
+                'l1Data', 'ready', 'done', 'resolved', 'merged', 'adm', 'atXQ', 'tries')
 
    def __init__(self, rnd, kind, toL1, line, t):
       self.rnd, self.kind, self.toL1, self.line, self.t = rnd, kind, toL1, line, t
@@ -104,6 +131,9 @@ class Req:
       self.ready = self.done = None
       self.resolved = False
       self.merged = []        # loads that hit this line while it is on its way to L1
+      self.adm = None         # time the miss took an FB or a PRQ entry (> t if it stalled)
+      self.atXQ = None        # time it got its XQ entry (offcore request sent)
+      self.tries = 0          # 'replay': replays that found no FB free
 
 
 class MemSystem:
@@ -119,17 +149,21 @@ class MemSystem:
       self.L1, self.L2, self.LLC = Cache(c['L1Size'], c['L1Assoc']), Cache(c['L2Size'], c['L2Assoc']), Cache(c['LLCSize'], c['LLCAssoc'])
       self.fb = []                 # requests holding an FB
       self.fbWait = deque()        # overflowed requests waiting for an FB, oldest first
+      self.prq = set()             # overflowed requests holding a PRQ entry
+      self.stalled = deque()       # misses that found FBs and PRQ full: not sent, uop not complete; oldest first
+      self.blocked = []            # 'replay': heap (program order, req) of blocked uops (overflowed: waiting for an FB)
+      self.replays = []            # 'replay': heap (arrival at the FB, seq, req) of replays on their way
+      self.fillPending = []        # claim6: heap (l2Data, seq, req) of overflowed L1-bound lines, until data in L2
       self.toL2 = []               # heap (atL2, seq, req): requests on their way to the L2
       self.xq = []                 # heap (l2Data, seq, req): XQ entries in use
       self.xqWait = deque()        # requests at the L2 waiting for an XQ entry
       self.inflight = {}           # line -> request bringing it in
       self.seq = 0
+      self.rng = random.Random(c['seed'])
       self.outstanding = 0         # L2 misses from L2 arrival until the data is back
-      self.nOvf = 0                # overflowed requests out (sent without an FB, data not yet back in L2)
-      self.ovfRel = []             # heap: when they stop counting
       self.reqs = []               # L1-miss requests (statistics)
       self.events = []             # (rnd, kind, level, t); uiCA reads [2] as the uop's memory level
-      self.samples = {}            # clock -> (FBs taken, uops waiting for an FB, XQ entries taken, outstanding)
+      self.samples = {}            # clock -> (FBs taken, uops waiting for an FB, XQ entries taken, outstanding, PRQ taken)
       for name, r in regions.items():
          if r.get('warm'):
             self.warm(bases[name], int(r['size']))
@@ -198,20 +232,32 @@ class MemSystem:
       r.level = 'L2' if inL2 else ('LLC' if self.LLC.lookup(r.line) else 'MEM')
       self.reqs.append(r)
       self.inflight[r.line] = r
-      if len(self.fb) < self.cfg['nFB'] and not (self.cfg['fbArb'] == 'old' and self.fbWait):
-         r.path = 'direct'
-         self._grant(r, t)
-      elif self.nOvf < self.cfg['nOverflow']:
-         r.path = 'overflow'
-         self.nOvf += 1
-         self.fbWait.append(r)
-         if not inL2:
-            r.level += '*'
+      if self.stalled and not (self.cfg['prqMode'] == 'replay' and len(self.fb) < self.cfg['nFB']):
+         self.stalled.append(r)                            # in order behind older stalled misses
+      elif len(self.fb) < self.cfg['nFB'] and not (self.cfg['fbArb'] == 'old' and self.fbWait):
+         self._direct(r, t)
+      elif len(self.prq) < self.cfg['nPRQ']:
+         self._overflow(r, t)
       else:
-         r.path = 'wait'                                   # nothing is sent before the FB grant
-         self.fbWait.append(r)
-         return
+         self.stalled.append(r)
+
+   def _direct(self, r, t):
+      r.path, r.adm = 'direct', t
       self._send(r, t)
+      self._grant(r, t)
+
+   def _overflow(self, r, t):
+      r.path, r.adm = 'overflow', t
+      self.prq.add(r)
+      if self.cfg['prqMode'] == 'claim7':
+         self.fbWait.append(r)
+      elif self.cfg['prqMode'] == 'replay':
+         heapq.heappush(self.blocked, ((r.rnd, r.t), r))
+      if r.level != 'L2':
+         r.level += '*'
+      self._send(r, t)
+      if r.kind != 'ld' and (self.cfg['ovfComplete'] == 'prq' or self.cfg['prqMode'] == 'claim6'):
+         self._resolve(r, None, t + 1)                     # the prefetch uop completes; its FB comes later
 
    def _send(self, r, t):
       r.atL2 = t + self.cfg['l2Pipe']
@@ -222,8 +268,8 @@ class MemSystem:
       c = self.cfg
       r.fbGrant = g
       self.fb.append(r)
-      if r.path == 'wait':
-         self._send(r, g)
+      if r.path == 'overflow' and self.cfg['prqRelease'] == 'grant' and self.cfg['prqMode'] == 'claim7':
+         self.prq.discard(r)
       if not r.toL1:
          if r.path == 'overflow':
             r.fbRelease = g + c['t2OverflowHold']
@@ -257,10 +303,12 @@ class MemSystem:
    # --- per-cycle update ------------------------------------------------------------------------------
    def tick(self, clock):
       c = self.cfg
+      nFb = len(self.fb)
       self.fb = [r for r in self.fb if r.fbRelease is None or r.fbRelease > clock]     # FB holds that ended
-      while self.ovfRel and self.ovfRel[0] <= clock:                                     # overflowed: data in L2
-         heapq.heappop(self.ovfRel)
-         self.nOvf -= 1
+      if c['prqMode'] == 'replay':
+         self._replay(clock, nFb - len(self.fb))
+      if c['prqRelease'] == 'data':                                                      # lines handed to an FB
+         self.prq = {r for r in self.prq if r.fbGrant is None or r.l2Data is None or max(r.fbGrant, r.l2Data) > clock}
       while self.xq and self.xq[0][0] <= clock:                                          # data back in L2
          heapq.heappop(self.xq)
          self.outstanding -= 1
@@ -268,42 +316,94 @@ class MemSystem:
          _, _, r = heapq.heappop(self.toL2)
          if r.level == 'L2':
             r.l2Data = clock
-            self._ovfOut(r)
+            self._picked(r)
             self._update(r)
          elif not r.toL1 and r.path == 'overflow' and c['dropT2OnXQFull'] and len(self.xq) >= c['nXQ']:
             r.level = 'drop'
             r.l2Data = clock
-            self._ovfOut(r)
+            self.prq.discard(r)
             self.inflight.pop(r.line, None)
          else:
-            self.outstanding += 1
             self.xqWait.append(r)
       while self.xqWait and len(self.xq) < c['nXQ']:                                     # XQ departures, in order
          r = self.xqWait.popleft()
-         r.l2Data = clock + (c['llcLat'] if r.level.startswith('LLC') else c['memLat'])
+         self.outstanding += 1                                                           # offcore request sent
+         r.atXQ = clock
+         r.l2Data = clock + (c['llcLat'] if r.level.startswith('LLC') else
+                             c['memLat'] + self.rng.randint(-c['memLatJitter'], c['memLatJitter']))
          self.seq += 1
          heapq.heappush(self.xq, (r.l2Data, self.seq, r))
          self._fillL2(r.line)
-         self._ovfOut(r)
+         self._picked(r)
          self._update(r)
-      if c['fbArb'] == 'old':
+      while self.fillPending and self.fillPending[0][0] <= clock:                        # claim6: data in L2,
+         self.fbWait.append(heapq.heappop(self.fillPending)[2])                          # the L1 fill needs an FB
+      if c['prqMode'] == 'replay':
+         self._admitStalledToPRQ(clock)
+      elif c['fbArb'] == 'old':
          self._grantWaiters(clock)
 
-   def _ovfOut(self, r):
-      if r.path == 'overflow':
-         heapq.heappush(self.ovfRel, r.l2Data)
-
    def endCycle(self, clock):
-      if self.cfg['fbArb'] == 'new':
+      if self.cfg['fbArb'] == 'new' and self.cfg['prqMode'] != 'replay':
          self._grantWaiters(clock)
       for line in [l for l, r in self.inflight.items()
                    if (r.l1Data if r.toL1 else r.l2Data) is not None and (r.l1Data if r.toL1 else r.l2Data) <= clock]:
          del self.inflight[line]
-      self.samples[clock] = (len(self.fb), len(self.fbWait), len(self.xq), self.outstanding)
+      self.samples[clock] = (len(self.fb), len(self.fbWait) + len(self.stalled) + len(self.blocked) + len(self.replays), len(self.xq), self.outstanding, len(self.prq),
+                             sum(1 for r in self.fb if r.path == 'overflow'), len(self.replays), len(self.blocked) + len(self.stalled),
+                             len(self.blocked) + sum(1 for x in self.replays if x[2].path == 'overflow'))   # x[8]: homeless (went through the PRQ, no FB yet; in-flight replays included) = fb_full signal
+
+   def _picked(self, r):
+      """the L2 has taken the request (L2 hit, or an XQ entry); claim6: its PRQ entry is freed and, for an
+      L1-bound line, the L2 will ask for an FB once the data is in L2"""
+      if self.cfg['prqMode'] in ('claim6', 'replay') and r.path == 'overflow':
+         self.prq.discard(r)
+         if r.toL1 and self.cfg['prqMode'] == 'claim6':
+            self.seq += 1
+            heapq.heappush(self.fillPending, (r.l2Data, self.seq, r))
+
+   def _replay(self, clock, nFreed):
+      """'replay': each FB that frees wakes the oldest blocked uop (program order) not already replaying; it reaches
+      the FB replayDelay cycles later and takes one if one is free (else it is blocked again). Stalled uops (never
+      sent: FBs and PRQ were full) are younger than every blocked one and come after them."""
+      c = self.cfg
+      for _ in range(nFreed):
+         if self.blocked:
+            r = heapq.heappop(self.blocked)[1]
+         elif self.stalled:
+            r = self.stalled.popleft()
+         else:
+            break
+         self.seq += 1
+         heapq.heappush(self.replays, (clock + c['replayDelay'], self.seq, r))
+      while self.replays and self.replays[0][0] <= clock:
+         r = heapq.heappop(self.replays)[2]
+         if len(self.fb) < c['nFB']:
+            if r.path == 'overflow':
+               self._grant(r, clock)
+            else:
+               self._direct(r, clock)                       # a stalled uop: sent now, with its FB
+         else:
+            r.tries += 1
+            if r.path == 'overflow':
+               heapq.heappush(self.blocked, ((r.rnd, r.t), r))
+            else:
+               self.stalled.appendleft(r)
+
+   def _admitStalledToPRQ(self, clock):
+      while self.stalled and len(self.prq) < self.cfg['nPRQ'] and len(self.fb) >= self.cfg['nFB']:
+         self._overflow(self.stalled.popleft(), clock)
 
    def _grantWaiters(self, clock):
       while self.fbWait and len(self.fb) < self.cfg['nFB']:
          self._grant(self.fbWait.popleft(), clock)
+      while self.stalled:                                  # admit stalled misses, in order
+         if len(self.fb) < self.cfg['nFB'] and not self.fbWait:
+            self._direct(self.stalled.popleft(), clock)
+         elif len(self.prq) < self.cfg['nPRQ']:
+            self._overflow(self.stalled.popleft(), clock)
+         else:
+            break
 
    # --- reporting -----------------------------------------------------------------------------------
    def summary(self, firstRnd, lastRnd):
@@ -322,9 +422,22 @@ class MemSystem:
       a['fb_mean'] = sum(x[0] for x in s) / n
       a['xq_full_frac'] = sum(1 for x in s if x[2] >= self.cfg['nXQ']) / n
       a['U'] = sum(x[3] for x in s) / n
+      a['prq_mean'] = sum(x[4] for x in s) / n
+      a['prq_full_frac'] = sum(1 for x in s if x[4] >= self.cfg['nPRQ']) / n
+      a['fb_mean_replay'] = sum(x[5] for x in s) / n                         # FBs held by replayed (overflowed) requests
+      a['fb_mean_direct'] = a['fb_mean'] - a['fb_mean_replay']
+      nf = self.cfg['nFB']
+      a['fb_free_replay_in_transit'] = sum(1 for x in s if x[0] < nf and x[6] > 0) / n   # FB free, a replay on its way
+      a['fb_free_waiters_blocked'] = sum(1 for x in s if x[0] < nf and x[6] == 0 and x[7] > 0) / n
+      a['fb_free_no_waiter'] = sum(1 for x in s if x[0] < nf and x[6] == 0 and x[7] == 0) / n
+      a['blocked_mean'] = sum(x[7] for x in s) / n
+      # cf. l1d_pend_miss.fb_full (one yes/no signal, event 0x48/0x2): on while some uop is blocked for want of an FB
+      # (a woken uop whose replay is on its way is not blocked); _periods = its off -> on transitions (cmask 1, edge)
+      a['fb_sig_frac'] = sum(1 for x in s if x[8] > 0) / n
+      a['fb_sig_periods_per_cycle'] = sum(1 for x0, x1 in zip(s, s[1:]) if x1[8] > 0 and x0[8] == 0) / n
       miss = [r for r in self.reqs if firstRnd <= r.rnd <= lastRnd and r.l2Data is not None
               and not r.level.startswith('L2') and r.level != 'drop']
-      a['W'] = sum(r.l2Data - r.atL2 for r in miss) / max(1, len(miss))
+      a['W'] = sum(r.l2Data - r.atXQ for r in miss) / max(1, len(miss))
       for k in sorted({e[1] for e in ev}):
          for lvl in sorted({e[2] for e in ev if e[1] == k}):
             out['per_iter'][f'{k}_{lvl}'] = sum(1 for e in ev if e[1] == k and e[2] == lvl) / nIter
@@ -333,14 +446,16 @@ class MemSystem:
             d, o = [r for r in rk if r.path == 'direct'], [r for r in rk if r.path == 'overflow']
             hold = lambda r: r.fbRelease - r.fbGrant
             a[f'{k}_p'] = len(o) / len(rk)
-            w = [r for r in rk if r.path == 'wait']
-            a[f'{k}_wait_share'] = len(w) / len(rk)            # waited for an FB before sending (counted as swpf)
-            a[f'{k}_H_w'] = sum(map(hold, w)) / max(1, len(w))
-            a[f'{k}_k_w'] = sum(r.fbGrant - r.t for r in w) / max(1, len(w))
+            st = [r for r in rk if r.adm > r.t]
+            a[f'{k}_stall_share'] = len(st) / len(rk)          # found FBs and PRQ full (not sent, uop not complete)
+            a[f'{k}_s'] = sum(r.adm - r.t for r in st) / max(1, len(st))
             a[f'{k}_H'] = sum(map(hold, rk)) / len(rk)
             a[f'{k}_H_d'] = sum(map(hold, d)) / max(1, len(d))
             a[f'{k}_H_o'] = sum(map(hold, o)) / max(1, len(o))
-            a[f'{k}_k'] = sum(r.fbGrant - r.t for r in o) / max(1, len(o))
+            a[f'{k}_k'] = sum(r.fbGrant - r.adm for r in o) / max(1, len(o))
+            # overflowed requests whose FB grant (replay) reaches the L2 after the data: cf. l2_rqsts.swpf_hit
+            a[f'{k}_tries'] = sum(r.tries for r in o) / max(1, len(o))   # failed replays per overflowed miss
+            a[f'{k}_late'] = sum(1 for r in o if r.l2Data <= r.fbGrant + self.cfg['l2Pipe']) / len(rk)
       return out
 
 

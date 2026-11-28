@@ -248,3 +248,66 @@ For t1, a short h lowers H, so λ and U rise. This is the current explanation of
 
 Trace an example: `python3 -c "import fbmodel as m; m.run('t1',pfonly=1,F=4,W=40,r=4,C=1000,R=4,c0=4,t1late=4,cycles=1030,warm=0,trace=(1000,1029))"`
 (`trace=(from, to)` prints each event with the FB contents, `*` = entry granted after overflow; `pfonly=1` = no demand load.)
+
+## 6. Overflow ("homeless") path: patent US9934149 and what our data says (2026-11-24)
+
+Source: US9934149B2, "Prefetch mechanism for servicing demand miss", **Qualcomm** (not Intel), filed 2016-03-31;
+cols 5-8 (PDF pages 8-9). Used only as an analogue. Intel-side evidence that the concept exists: the Gracemont
+(E-core) MSR field `L1_HOMELESS_THRESHOLD`. Terms: FB = fill buffer, PRQ = prefetch request queue (address-only),
+homeless miss = a miss that found no free FB.
+
+### Common start (FIG. 2, timeline 214)
+A miss that finds no FB free puts its address in a PRQ entry, and a prefetch into L2 starts at once without waiting
+for an FB. L2 is checked first; if the line is already in L2, no prefetch is sent. Later, the line must go
+L2 -> FB -> L1. The patent gives three mechanisms for that last step.
+
+### Mechanism 1: replay (col 7, lines 1-47), timing set by the CPU
+The original miss was never served, so the processor replays it. The replay misses L1 again; if an FB is free, the
+line is read from L2 into it. If no FB is free:
+
+| | PRQ freed after forwarding (claims 6/16) | PRQ held, the "associated PRQ" (claims 7/17) |
+|---|---|---|
+| replay, no FB free | turned into a prefetch again (new PRQ entry); it hits in L2, so nothing is fetched from memory; waits for an FB | address matches the still-held PRQ entry; no new prefetch; the replay joins the prefetch in progress |
+| PRQ entry freed | right after forwarding | when an FB takes the replay |
+
+The replay can repeat until it gets an FB.
+
+### Mechanism 2: reserved FB, no replay (col 7 line 48 - col 8 line 18), timing set by L2
+- FBs are monitored; when one frees, it **may be reserved** for the homeless miss, and the FB records which PRQ entry it
+  belongs to.
+- L2 is told that an FB is waiting for a line requested through the PRQ.
+- When the line is in L2, L2 **pushes** it into the reserved FB (identified directly, or through the PRQ id the FB
+  recorded). No demand miss is replayed.
+- So the FB is taken **when it frees, possibly long before the data reaches L2**, and held until L2 pushes the line.
+
+### Mechanism 3: retention (col 8, lines 19-42)
+Lines prefetched into L2 this way are marked so they are not evicted until they reach an L1 FB.
+
+### Not specified by the patent
+- Who wins a freed FB: a waiting homeless miss, or a new miss. The text only says the FB "may be reserved".
+- What happens when both the FB and the PRQ are full (background section: conventional stall).
+
+### What our measurements say (t0, prefetch-only, 1x1, pad sweep 0..120)
+| fact | measured | consequence |
+|---|---|---|
+| L1D fills per t0 (`l1d.replacement / sw_prefetch_access.t0`) | 1.00 at every pad (t1: 0.00) | every overflowed t0 line still reaches L1, so it still takes one FB at some point (assumes L1D fills only through an FB; Intel docs, no counter) |
+| hwpf + swpf per t0 | 1.0000 at every pad | a line is never fetched from memory twice: a replay or late fill always finds the line in L2 or in flight (fits mechanism 3) |
+| p = hwpf share | .83 at pad 0, falls to .03 at pad 120 | a waiting homeless miss does **not** always win a freed FB; if it did, p -> 1 at pad 0 |
+| PEBS t0 dispatch -> completion, median | 218 cycles at pad 0, 66 at pad 16 (W ~ 330) | the t0 uop waits before it completes, and is usually accepted before its data reaches L2 |
+| fb_full | .70 at pad 40, .30 at pad 80 | FBs stay busy long after the core has slowed down |
+
+Retirement is in program order, so a t0 waiting to be accepted blocks retirement of every younger uop (including the
+independent pad adds) until the ROB fills. A t0 does not wait for its data before it retires: at pad 120 the ROB holds
+512 / 127 = 4 prefetches, and if each waited W ~ 330 the loop could not beat ~82 cycles/line; the measured rate is 28.3.
+
+### Model runs so far (`memsys.py`, t0 sweep, mean abs error over cycles/line and U)
+| variant | error | what goes wrong |
+|---|---|---|
+| claim 7 (PRQ held until FB grant), j = 8..24 | 19-20 % | p trend backwards |
+| user rule: FB, else PRQ, else stall; uop done at FB grant; j = 4..16 | 14-24 % | p = 1.0 at every pad (freed FBs go to homeless misses first) |
+| claim 6 + L2-driven fill: PRQ freed at XQ pickup, fill takes an FB only when data is in L2 (j = 16) | 33 % | p right within ~.07 up to pad 56, but t0 becomes XQ-bound (U = 36, ~9 cycles/line at pads 0-32) and the FB is almost never full above pad 32 (fill holds an FB only ~11 cycles) |
+
+### Candidate next
+Mechanism 2 as a model option: the PRQ is freed at XQ pickup (keeps p right); a freed FB is reserved for a waiting
+homeless miss and held until L2 pushes the line, so an overflowed t0 costs an FB from reservation to data arrival.
+Open: the arbitration between a homeless reservation and a new miss for a freed FB.
