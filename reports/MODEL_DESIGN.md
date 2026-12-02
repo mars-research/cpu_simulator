@@ -1,0 +1,332 @@
+# Xeon Max L1 fill-buffer model: design rounds, what fits, what controls what (2026-11-25)
+
+Prefetch-only loop (1 thread, HBM, HW prefetchers off), pads 0..120 (`add` and `nop`), prefetcht0 / prefetcht1,
+SMT on (sibling polling, the default truth) and off. Scorer: 69 "trend laws" with tolerances from run-to-run noise
+(`test/score.py`); CORE = mean over 14 law families (lower is better; ground truth vs itself 0.02),
+PEBS = latency-distribution laws. Seed noise: CORE ±0.08, PEBS ±0.3. All scores below were re-run independently.
+
+| model | CORE | PEBS | laws passed |
+|---|---|---|---|
+| current tree (`prqMode=replay nPRQ=16 replayDelay=2`, with `-smt`) | 2.15 | 0.84 | 13/69 |
+| design S: FB-ID binding | 1.60 | 0.77 | 29/69 |
+| r3a hcap: homeless threshold | 1.26 | 0.74 | 35/69 |
+| r3b K16: S + new-miss window + idle steal | 1.07 | 0.73 | 41/69 |
+| final `fbid` (seeds 1 / 2) | 0.88 / 0.89 | 0.55 / 0.79 | 47 / 48 |
+| `fbid` + push watermark (§6.3; seeds 1 / 2) | 0.70 / 0.78 | 0.53 / 0.56 | 46 / 49 |
+| **`t1a`: + bounded L2 queue, t1 rules** (§6.5; seeds 1 / 2) | **0.68 / 0.69** | **0.56 / 0.58** | **47 / 49** |
+
+## 1. Measured facts the model is built on
+
+| fact | evidence |
+|---|---|
+| The sibling hyperthread never halts (all cpuidle states disabled), so ROB / LB / SB / IDQ are split in half | `one_thread_active` = 0; slots 3.2 per cycle vs 6.0 with cpu64 offline |
+| The in-flight window is set by ROB entries | PEBS p99 / (cycles per line) = 44 lines SMT on vs 75 off (pad 0), 16.7 vs 29.4 (pad 16); a nop pad gives the same window as an add pad |
+| Add and nop pads behave the same | equal up to pad ~56; nop diverges from pad 64 (legacy decode); same uops per line, so pressure is per ROB entry |
+| Every t0 line is filled into L1 exactly once; each t0 is dispatched about once | l1d.replacement per prefetch 1.00; ~1.01 load-port uops per t0 |
+| p (homeless share) is one function of fb_full for t0 add, t0 nop, t1 (pads ≥ 32) and SMT off | ~1.1–1.2·fb at low fb; saturates at **0.83 for fb ≥ 0.93** |
+| The ~17 % direct floor is backlog-independent | direct rate (1−p)/c ≈ 0.014–0.017 per cycle at pads 0–16, SMT on and off |
+| At saturation, each direct follows one ~4-cycle free-FB window | fb_full_periods ≈ 1−p; off-window 4.0 (on) / 3.3 (off) cycles |
+| A replay hits L2 exactly when its FB grant came after the data arrived | swpf_hit = share of PEBS latency > ~W |
+| Directs complete in exactly 5 cycles; homeless t0 latency rises with age up to ~W | PEBS, all t0 points |
+| A t1 does not hold an FB until its data arrives | it would need 26–30 FBs; implied homeless t1 FB hold ~60 vs ~142 for t0 |
+| Some t1 prefetches are dropped at pads 0/8 | 8 % / 1.6 % produce no offcore request; truth is per offcore request, so t1 pad 0 is 8.77 cycles per prefetch |
+
+## 2. Final model (`prqMode=fbid`, diff `data/designs/fbid_final.diff`, memsys.py only; apply with `git apply --directory=src` at the repo root)
+
+Parameters: `homelessMax=10 fbidWindow=8 fbidIdle=8 t2OverflowHold=60 fbidSig=reserved dropT2OnXQFull=false`,
+gamma memory latency (`memLat=338 memLatMin=270 memLatSd=50`), uiCA `-smt` for SMT-on cases.
+
+**Rules, and the measured trends each one controls** (from ablation: score change when the rule is removed)
+
+| rule | hardware reading | controls (ablation Δ) | backing |
+|---|---|---|---|
+| ROB/LB/SB/IDQ halved with SMT on | static partitioning while the sibling is active | in-flight window, mid-pad throughput, PEBS tail; sweep error 19 % → 11.7 % with the old memory model | measured (SMT A/B, nop pad) + Chips and Cheese |
+| Direct: a miss that finds a free FB takes it | normal L1 miss allocation | the 5-cycle PEBS directs | measured |
+| Homeless: no free FB → sent to L2 at once (hwpf) and tagged with the oldest busy FB not yet tagged; takes that FB when it frees, with no re-dispatch; looks up L2 again | an FB-ID tag carried by the homeless request (Qualcomm US9934149-like) | rising-hazard PEBS shape and window, periods, xq_full, t1 behaviour (+0.54) | PEBS shape, 1.01 port uops, swpf_hit = late grants; tag choice is an assumption |
+| Threshold K = 10: when ≥ K FBs are held by homeless fills, a freed FB is held open for new misses (next row); below K it goes to its tagged homeless request at once. Not a hard cap: after the window the homeless request still gets the FB | Gracemont exposes `L1_HOMELESS_THRESHOLD` (exact semantics unknown) | backlog-independent p floor ~0.83 (SMT on and off), p(fb) curve, SMT ratio (+0.23) | K fitted; flat for K 8–12 |
+| At or above the threshold, a freed FB is offered to new misses for D = 8 cycles first, then to its tagged request | arbitration at the FB allocation port | p over pads, swpf_hit, xq_full (+0.23) | assumption; flat for D 6–10 |
+| An FB with no tagged request goes to the oldest homeless request after D idle cycles | replaces the steal / deadlock fixes | throughput and U (no idle FBs), periods, nop = add (+0.61) | assumption |
+| t1: homeless t1 holds its FB 60 cycles; t1 is not dropped when the XQ is full | t1 fills L2 only | t0/t1 ratio, t1 throughput, xq_full (+0.16 / +0.35) | 60 derived from the FB budget; drop rule from data |
+| fb_full counts an FB reserved in its window as taken | PMU signal definition | p(fb) curve and periods only (+0.14) | modelling choice |
+| Memory latency gamma (sd 50, min 270, mean 338) | HBM latency spread | p, fb_full, PEBS (+0.42 fixed; +0.29 sd 20) | **not measured**; load-bearing |
+
+## 3. How close (final design, seed 1; model / measured)
+
+| case | cycles/line | U | p | fb_full |
+|---|---|---|---|---|
+| t0 pad 0 | 11.67 / 11.24 | 28.9 / 30.1 | .84 / .83 | .92 / .93 |
+| t0 pad 16 | 16.77 / 17.09 | 20.2 / 21.2 | .73 / .74 | .89 / .88 |
+| t0 pad 48 | 20.29 / 21.20 | 16.7 / 15.7 | **.64 / .48** | **.81 / .62** |
+| t0 pad 64 | 21.40 / 22.55 | 15.9 / 14.8 | **.59 / .37** | **.74 / .46** |
+| t0 pad 96 | 25.06 / 25.11 | 13.6 / 13.1 | .06 / .15 | .15 / .16 |
+| t0 pad 120 | **31.0 / 28.3** | 11.0 / 11.7 | 0 / .03 | 0 / .02 |
+| t1 pad 0 (per prefetch) | 9.14 / 8.77 | 36.0 / 35.1 | **.89 / .71** | .81 / .95 |
+| t1 pad 16 | 10.22 / 9.97 | 33.2 / 33.2 | .67 / .61 | .71 / .68 |
+| t1 pad 48 | 16.98 / 17.03 | 20.0 / 19.1 | .36 / .31 | .51 / .39 |
+| SMT off t0 pad 0 | 9.72 / 9.86 | 34.0 / 33.6 | .87 / .83 | .95 / .95 |
+| SMT off t0 pad 16 | 13.44 / 13.28 | 24.8 / 24.5 | .76 / .82 | .89 / .94 |
+
+Pad-0 extras, SMT on: swpf_hit .264 / .257; xq_full .14 / .16; PEBS p50 198 / 218, p99 640 / 505, ≤ 8 cycles
+.178 / .167; fb_full periods .12 / .18 with 8- vs 4-cycle off-windows. Nop pads 0–56: mean cycles error 3.1 % (t0),
+4.9 % (t1).
+
+**Close:** throughput and U for t0 and t1 at all pads ≤ 96; the pad-0 p floor in both SMT modes; fb_full at pad 0 and
+16; swpf_hit at pad 0; the SMT on/off shift; add = nop; the PEBS shape at pads 0 and 16.
+
+## 4. What is missing or wrong in the simulator
+
+1. **p and fb_full too high at pads 32–80** (pad 64: p .59 vs .37). The threshold window keeps favouring new
+   misses (and so keeps homeless requests waiting) after the backlog is gone. K16 tracked this range better, so the threshold rule is too rigid; the real
+   rule probably depends on occupancy more smoothly.
+2. **FB grant order.** In every design, homeless grants are far from program order (13–28 % go to the oldest), so the
+   ROB head waits 100–400 cycles and retirement and t0 arrival come in bursts. This makes the fb_full off-windows too
+   long (8–50 vs ~4 cycles) and periods too few. Core-side fixes were ruled out: SMT allocation alternation breaks the
+   core-only calibration (7.5 % → 80.6 %); retire alternation doesn't help. Strict oldest-first is ruled out by the
+   PEBS shape. The real rule is "mostly in order but not FIFO", and it isn't found yet.
+3. **t1 at pad 0:** too homeless (p .89 vs .71), XQ saturated; t1 drops (8 %) are not modelled in a way that fits.
+4. **Pads ≥ 112:** 7–10 % too slow in every design. This is a core / front-end issue: rename-exec 0.25 cycles per add
+   vs 0.21 measured, from the core-only check.
+5. **SMT off:** PEBS p99 too long (981 vs 744); swpf_hit too low (.37 vs .47); pad-16 p .76 vs .82.
+6. **Unmeasured inputs the model depends on:** the memory-latency spread (the biggest single sensitivity); the
+   meaning of `L1_HOMELESS_THRESHOLD`; whether homeless t1s count toward the same threshold.
+7. **Core-only (L1-resident) error 7.5 %:** separate front-end issue, untouched.
+
+## 5. Suggested next measurements
+
+(Superseded by the prioritised list in §6.6.)
+
+- **Memory-latency distribution**, e.g. PEBS on demand loads at low load. This is the most load-bearing unmeasured input.
+- **The threshold's semantics:** vary the number of t0s in flight at fixed pad, by limiting the in-flight window with SMT on and off or with a nop count, to see if the direct floor is a fixed FB count.
+- **t1 PEBS at pads 0–16 (re-run; the pad-32 run was perturbed) and t1 swpf_hit,** to pin down the t1 path.
+
+## 6. Round 5 (2026-11-30): queue policy and the push watermark
+
+Simulation only (no new measurements). Diff `data/designs/fbid_press.diff` (against the tree's memsys.py; contains all of
+`fbid_final.diff`). Best setting: the §2 parameters with **`fbidPress=4 fbidIdle=4`**.
+
+### 6.1 Queue policy: per-FB queues vs one global queue
+
+Options added: `fbidQueue=perfb|global`, `fbidFallback=random|least|oldest` (which busy FB a homeless request is tagged
+with once every busy FB is tagged), and the summary stats `grant_oldest` / `grant_rank_mean` (share of homeless grants
+that go to the oldest waiting homeless request; mean number of older waiting requests at a grant).
+
+| variant (§2 parameters otherwise) | laws | CORE | PEBS | t0 p0 c/line (11.24) | fb_full periods p0 (.181) | grants to the oldest, on / off |
+|---|---|---|---|---|---|---|
+| per-FB, random fallback (§2) | 47 | 0.88 | 0.55 | 11.67 | .123 | 22 % / 12 % |
+| per-FB, least-loaded fallback | 46 | 0.94 | 0.54 | | .085 | 17 % / 10 % |
+| per-FB, oldest-FB fallback | 47 | 0.90 | 1.02 | | .158 | 31 % / 34 % |
+| global, oldest first, `fbidSig=reserved` | 22 | 1.81 | 0.84 | 9.43 | 0 (fb_full 1.00) | 100 % |
+| global, oldest first, `fbidSig=allTaken` | 24 | 1.70 | 0.84 | 9.43 | .145 | 100 % |
+
+- The fallback rule barely moves CORE (within seed noise) but moves the PEBS tail and the periods.
+- **The throughput fit depends on out-of-order grants.** Oldest-first grants make the model too fast (t0 p0 9.43,
+  XQ full 100 %; t1 pads 0–16 ~6 cycles/line, faster than the XQ drains, so the queue in front of the XQ grows without
+  bound and the run has no steady state). Granting the oldest request (data closest) shortens homeless FB holds (t0 p16:
+  203 vs 229 cycles), which raises FB throughput. So §4.2's "grant order" problem cannot be fixed by ordering alone: the
+  model has no back-pressure on homeless requests (no PRQ / L2-queue limit), and per-FB disorder currently stands in
+  for it.
+- **`fbidSig=reserved` only works with per-FB tags**: with a global queue every waiting request claims every free FB and
+  fb_full is 1.00 (the old `replay` failure). fb_full turns off only when an FB frees with nobody tagged to it, for up to
+  `fbidIdle` cycles; directs that take a tagged FB in its D window are invisible to fb_full (model periods .123 vs a
+  direct share of .16; measured .181 vs .172, i.e. every direct follows an OFF window).
+- `fbidBind=False` in `fbid_final.diff` is not a global queue: it tags every request with FB 0.
+
+### 6.2 Why p and fb_full were too high at pads 32–88
+
+- If every t0 were direct, the loop would need (W + 22) / c FBs: 16.7, 15.8, 14.7, 14.0, 12.4 at pads 48, 64, 80, 96, 120.
+  Measured p falls smoothly (.48, .37, .26, .155, .03); §2 stays high (.64, .59, .46) then drops off a cliff (.06 at 96).
+- In §2 at pad 64 a homeless t0 takes an FB 48 cycles after dispatch and holds it 314 cycles (direct: 362), so going
+  homeless frees almost no FB capacity and the FBs stay saturated. Only ~8.7 FBs are homeless-held there, below K, so
+  the D window never applies. No setting of K, D, `fbidIdle`, `fbidSig` or `memLatSd` fixes pads 48–80 without breaking
+  the pad 0–16 floor.
+- The hardware at pad 64 is 46 % slower than its own core (L1-resident loop extrapolated ~15.4 vs 22.55 cycles/line),
+  yet fb_full is only .46: FBs sit free while homeless requests wait. That fits homeless t0s that do not take a free FB
+  at once at light load.
+- A push-only rule (a homeless t0 gets its FB only when its data is in L2) fits pads 48–80 (p64 .38 / .37) but puts a
+  floor of ~.48 on p at pads 0–16 and deadlocks pad 0. PEBS at pad 16 (median 66 << W) also shows early grants at low
+  pads. So two regimes are needed.
+
+### 6.3 The rule (`fbidPress`)
+
+While fewer than `fbidPress` homeless requests are waiting, a freed FB whose tagged head is a **t0** is handed over only
+once that request's data is in L2; until then a new miss may take it (direct), and fb_full does not count it as
+reserved. At or above the watermark the §2 rule applies (K = 10, D = 8). t1 keeps the §2 rule (push for t1 made t1 pads
+16–40 up to 20 % too slow: its uop waits ~W at the ROB head). Hardware reading: at light load the L2 pushes the line into
+a free FB (the Qualcomm "reserved FB, L2 pushes" option); under a deep backlog the waiting requests take freed FBs
+early. The watermark is an assumption (no source), like K; 3–5 score about the same, 4 is best. `fbidIdle` 8 → 4 then
+gives the measured ~4-cycle fb_full OFF window (4.2) and the best CORE.
+
+| setting (§2 + …) | laws | CORE | PEBS | note |
+|---|---|---|---|---|
+| `fbidPress=4` (t0 and t1) | 44 | 0.88 | 0.61 | p, fb fixed for t0; t1 pads 16–40 too slow |
+| `fbidPress=4`, t0 only | 45 / 48 | 0.82 / 0.83 | 0.61 / 0.65 | seeds 1 / 2 |
+| **+ `fbidIdle=4`** | **46 / 49** | **0.70 / 0.78** | **0.53 / 0.56** | seeds 1 / 2 |
+| + `fbidIdle=6` | 50 | 0.82 | 0.76 | |
+| + `fbidIdle=12` | 41 | 0.94 | 0.71 | |
+| `fbidIdle=4`, `fbidPress=3` / `5` | 49 / 49 | 0.72 / 0.70 | 0.55 / 0.54 | |
+| `fbidIdle=4`, `fbidWindow=12` | 49 | 0.89 | 0.58 | |
+| `fbidPress=4`, K = 8 / 12 | 40 / 45 | 0.83 / 0.87 | 0.51 / 0.71 | `fbidIdle=8` |
+
+Family scores, §2 → §6 (seed 1): throughput 0.93 → 0.63, p 1.58 → 1.24, fb_full 1.61 → 1.08, fb periods 1.19 → 1.05,
+SMT ratio 0.69 → 0.32, t1 drops 1.43 → 0.14; worse: xq_full 0.52 → 0.96, swpf_hit 0.53 → 0.64, U 0.51 → 0.69.
+
+**Close now:** t0 SMT-on throughput within 4.5 % at every pad 0–96 (pad 0 exact); t0 p within ~0.05 at pads 0–64
+(pad 64 .42 / .37); fb_full OFF window 4.2 / 4.
+
+**Still wrong:**
+1. **t1 pads 0–24 too homeless** (p .94 / .71 at pad 0, .78 / .61 at 16), XQ saturated at pads 16–24 (.98 / .63) — the
+   shorter idle timeout sends idle FBs to waiting t1s sooner. Next: a separate idle timeout or watermark for t1.
+2. t0 pads 72–88: p .36–.38 vs .26–.31, fb_full ~.51 vs .30.
+3. Pad 96: p .06 vs .15 — the core is too slow per add (§4.4), so FBs never saturate there. Fixing the core will make the
+   mid pads faster too, so the FB rule must be re-checked after that.
+4. SMT-off fb_full periods (.068 vs .154) and the pad-0 PEBS p99 (~25 % too long), as before.
+
+### 6.4 Queue length and the load-buffer reading of the steal (2026-12-01)
+
+Question: is each per-FB queue a fixed-length hardware queue whose limit shapes PEBS? Tested in a scratch copy
+(not kept as an option): the queue is just load-buffer entries carrying an FB-ID; tag = least-filled busy FB, granted
+longest ago; no steal, no random fallback, no push; cap L per FB, a miss finding every queue full stalls at the load
+port with one wake-up; fb_full = "a load is waiting and all 16 FBs are allocated".
+
+| variant | t0 cycles error, pads 0 / 16 / 48 / 64 | t0 p, pad 64 (.37) | t0 fb_full p0 (.93) | t1 p16 cycles | t0 p0 PEBS p99 (505) |
+|---|---|---|---|---|---|
+| §6.3 best | 0 / −2 / −3 / −3 % | .42 | .96 | −5 % | 625 |
+| no cap, no steal | +17 / +14 / +7 / +5 % | .34 | .57 | +57 % | 806 |
+| L = 1 / 2 (3, 4 = no cap) | +31 / +14 % at p0; else as no cap | .34 | .58–.62 | +57 % | 806–813 |
+| no cap + steal after 4 idle cycles | +6 / −2 / −5 / −6 % | .62 | .75 | −5 % | 685 |
+
+- **The queue length never binds** except at pad 0 with L ≤ 2 (queues are 1–2 deep elsewhere), and it doesn't shorten
+  the PEBS tail. Negative result.
+- **The steal is needed:** without it an FB that frees with nobody tagged sits idle while other loads wait (7–17 % slow,
+  t1 +57 %). In load-buffer terms it is cheap: when FB j frees, the wake-up matches waiting entries with ID j; if none
+  matches within `fbidIdle` cycles, it matches any waiting entry and picks the oldest (a wildcard term on the same
+  match-and-age-pick logic, plus a small timer per FB). No separate queues and no re-tagging.
+- **The push rule, not the queue structure, fixes the mid pads** (steal without push: pad-64 p .62).
+- **fb_full must count an FB held open in the new-miss window as taken** (.93–.96 at pad 0); the "waiting and 16
+  allocated" definition gives .75–.78. Either those short windows don't exist on the chip or the counter ignores them.
+
+### 6.5 Round 6: prefetcht1 (2026-12-01), design `t1a`
+
+Diff `data/designs/fbid_t1.diff` (against the tree's memsys.py; contains all of `fbid_press.diff`). All new options default
+off, so `fbid_press` runs unchanged. Best setting (`t1a`) = the §6.3 parameters with
+**`t2OverflowHold=30 xqWaitMax=32 fbidT1Win=16 dropT2Direct=false dropFree=false`**.
+
+**Root cause of the §6.3 t1 errors:** the model had an unbounded queue in front of the XQ. At t1 pads 0–16 the XQ is
+saturated, t1 requests pile up there, and a direct t1 holds its FB the whole time (1,357 cycles at pad 0 vs W ≈ 334).
+Directs clog the FBs, almost every t1 goes homeless (p .94 vs .71), and the run has no steady state; the t1-drop law
+passed only because 8 % of requests were still queued at the end.
+
+Little's law on the measured counters: the direct t1 rate is swpf / c = .268 / 8.77 = .031 per cycle at pad 0, so
+filling 16 FBs needs a direct hold of ≈ 523 cycles = W + ~185 waiting for an XQ entry (XQ full .92). At pad 32
+(.577 / 13.9) the hold is ≈ W, with no XQ wait. So a direct t1 does hold its FB until the L2 has its line, and the queue
+in front of the XQ is bounded.
+
+**The three t1a rules:**
+
+| rule | option | hardware reading | backing |
+|---|---|---|---|
+| L2 miss queue of 32 entries in front of the 36-entry XQ; a homeless t1 arriving when it is full is dropped (no offcore request), but its uop still waits for an FB | `xqWaitMax=32 dropT2Direct=false dropFree=false` | bounded L2 request queue; t1 is a hint, so it may be dropped | size fitted to the 8 % drop rate; direct hold at pad 0 becomes 542 (Little: ~523) |
+| homeless t1 holds its FB 30 cycles (was 60) | `t2OverflowHold=30` | FB used only to hand the request to L2 | fitted |
+| a freed FB whose next tagged request is a t1 is held open 16 cycles for new misses, at any load | `fbidT1Win=16` | L1 favours new misses over waiting prefetch-to-L2 requests; same per-FB timer as D | fitted |
+
+| model | laws | CORE | PEBS |
+|---|---|---|---|
+| §6.3 `fbid_press`, seeds 1 / 2 | 46 / 49 | 0.70 / 0.78 | 0.53 / 0.56 |
+| **`t1a`, seeds 1 / 2** | **47 / 49** | **0.68 / 0.69** | **0.56 / 0.58** |
+
+t1, model / measured (seed 1; `fbid_press` → `t1a`):
+
+| pad | cycles per prefetch | p | fb_full | xq_full |
+|---|---|---|---|---|
+| 0 | 8.66 → 8.53 / 8.77 | .94 → .81 / .71 | .90 → .87 / .95 | 1.00 → .96 / .92 |
+| 16 | 9.51 → 9.91 / 9.97 | .78 → .64 / .61 | .77 → .80 / .68 | .98 → .61 / .63 |
+| 24 | 11.48 → **13.74** / 11.95 | .61 → .44 / .50 | .75 → .75 / .59 | .30 → .01 / .05 |
+| 32 | 15.08 → 13.48 / 13.90 | .43 → .45 / .42 | .66 → .69 / .52 | 0 |
+| 48 | 16.80 → 16.65 / 17.03 | .38 → .31 / .31 | .53 → .59 / .39 | 0 |
+| 64 | 18.81 → 19.06 / 19.51 | .30 → .23 / .23 | .40 → .41 / .27 | 0 |
+
+Families: xq_full 0.96 → 0.30, p 1.24 → 0.78, t1 drops now pass in a steady state (.90 offcore requests per prefetch
+vs .92). Worse: t1 pad 24 is 15 % slow (fails L1b); t1 fb_full .12–.2 too high at pads 24–80 (L6 1.08 → 1.19, L7
+0.87 → 1.19); the t1 pad-0 PEBS shape (below). t0 is unchanged.
+
+**Ruled out on the way** (scratch options, kept in the diff, all default off):
+- *H2, a homeless t1 never takes an FB* (`t1Homeless=l2q`: it completes when the L2 queue takes it): good at pad 0
+  (−6 %, p .76) but 24–32 % too fast at pads 32–48 with the XQ full. So a homeless t1 does wait for an FB.
+- *Drop any t1 when the L2 queue is full* (`dropT2Direct=true`): −72 % cycles at pad 0. *Free the uop of a dropped t1*
+  (`dropFree=true`): 36–44 % dropped instead of 8 %, −40 %.
+- *Direct t1 completes only once the L2 accepts it* (`t1DirectDone=accept`): barely moves anything.
+- *Homeless t1 releases its FB when the L2 takes its request* (`t2OvfHoldTo=xq`): pad-0 PEBS worse (TV .36–.48).
+- *Homeless t1 not tagged, takes any freed FB after `fbidT1Win`* (`t1Global=true`, `t1Pick=oldest|random|index`):
+  oldest-first gives a narrow peak (TV .59) and 40 % drops at pad 0; `index` (lowest load-buffer slot) stays bimodal
+  (TV ~.40); `random` with `fbidT1Win=4` (run `it2_r4`) gives the best t1 shapes but leaves FBs idle (below).
+
+**t1 PEBS shape (the main open problem).** TV = total-variation distance, 25-cycle bins (lower is better). Pad 32 is
+the run marked unreliable, but it is the only light-load t1 PEBS.
+
+| design | CORE, seeds 1 / 2 | t1 p0 TV | t1 p32 TV | t1 p0 ≤ 8 cycles (.124) | note |
+|---|---|---|---|---|---|
+| `fbid_press` | 0.70 / 0.78 | .20 | .23 | .08–.11 | no steady state at pads 0–16, so not trustworthy |
+| `t1a` | 0.68 / 0.69 | .35 | .17 | .18–.19 | bimodal: spike at 20–39, hump at 200–400 |
+| `it2_r4` (t1a + `t1Global=true t1Pick=random fbidT1Win=4`) | 0.88 / 0.75 | .24 | .11 | .22 | t1 fb_full .55–.69 vs .95 at p0; t1 pad 16 14–25 % slow |
+
+- The measured pad-0 homeless-t1 wait is almost exponential (p50 82 / p75 184 / p90 305 vs 83 / 166 / 276 for an
+  exponential with mean 123): memoryless, as from a pick that ignores age. Waits tied to one FB's release (per-FB
+  binding) give a bimodal shape; age-blind picking gives the right shape but FBs go idle. No tested design gets
+  **FBs always full and an exponential wait** at once.
+- **No variant reproduces the direct-t1 completion:** at pad 0 only 12.4 % of t1s complete in ≤ 8 cycles, but 26.8 %
+  were direct (swpf_miss share), so about half the direct t1s take more than 8 cycles. At pad 32 it is the reverse
+  (.672 ≤ 8 cycles vs .577 direct). The model completes every direct t1 at 5 cycles. So PEBS "completion" of a t1 is
+  probably not "FB grant + 1"; it may track acceptance by some L1→L2 structure. Until that is known the pad-0 TV can't
+  go much below ~.2 (the ≤ 8 bin alone contributes ~.07).
+
+**Still wrong after t1a** (besides the t1 shape): t0 pads 72–88 p .36–.38 vs .26–.31; t1 pad 24 slow and t1 fb_full
+high at pads 24–80; fb_full periods at pad 0 (.12 vs .18 SMT on, .07 vs .15 off; the off-window length is right, there
+are too few); t0 pad-0 PEBS p99 25 % (on) / 34 % (off) too long; the core too slow per add at high pads (§4.4).
+`t1a` still uses the random fallback tag of §6.1; the deterministic least-filled tag of §6.4 has not been scored with
+the full law set.
+
+### 6.6 What to measure next (when the Xeon Max is available)
+
+In priority order. Each item names the model question it settles. Counters as in `scripts/` (`pebs.sh`,
+`run_roi.sh`); record PEBS and the counters **in the same run** where possible.
+
+1. **t1 PEBS at pads 0, 8, 16, 24 (and re-run 32), with `l2_rqsts.swpf_miss`, `l2_rqsts.hwpf_miss`,
+   `l2_rqsts.swpf_hit`, offcore requests, fb_full and xq_full alongside.** Settles: what a t1 uop waits for when it
+   completes (the ≤ 8-cycle vs direct-share mismatch at pad 0 and its reversal at pad 32), whether the homeless-t1 wait
+   stays exponential as the XQ unsaturates, and the t1 pad-24 kink. This is the most useful single measurement now.
+2. **Memory-latency distribution:** PEBS load latency on demand loads to HBM at low load (e.g. one pointer chase, or
+   the t0 loop at a large pad where p ≈ 0). Settles the gamma spread (min 270, sd 50), still the largest unmeasured
+   sensitivity, and the t0 PEBS p99 tail (is it latency spread or grant order?).
+3. **L2 queue / t1 drop vs load:** t1 offcore requests per prefetch at pads 0, 4, 8, 12, 16 (and with the in-flight
+   window reduced, e.g. SMT off vs on). Settles the L2 miss queue size (fitted 32) and whether drops start when the XQ
+   fills or when a separate queue fills.
+4. **The homeless threshold and watermark:** at a fixed pad, vary the number of prefetches in flight (nop count or
+   SMT on / off) and record p, fb_full and fb_full periods. Settles whether the ~17 % direct floor is a fixed FB count
+   (K) and where the light-load push regime (`fbidPress`) starts.
+5. **Mixed t0 / t1 loop** (needs a new loop variant: alternate t0 and t1 lines) at pads 0 and 32 with the same counters. Settles whether homeless
+   t1s count toward the same threshold as t0 and whether t1s share the per-FB wake-up with t0s.
+6. **PEBS sample counts:** the SMT-off and later-batch PEBS runs have ~100× fewer samples than the first batch at the
+   same period (10007); the script is unchanged, so check the `perf record` output (lost samples, throttling, the
+   `ldlat` value) before relying on them.
+
+## Files
+
+Paths from the repo root (layout: `usage.md`).
+- Scorer: `test/score.py`; trend extraction from measured data: `scripts/analyze.py`; runs: `scripts/run_base.sh`.
+  Usage: `bash scripts/run_base.sh $PWD X $F; .venv/bin/python test/score.py build/xmax/compare_X -v`,
+  with `F="prqMode=fbid homelessMax=10 fbidWindow=8 fbidIdle=8 t2OverflowHold=60 fbidSig=reserved dropT2OnXQFull=false memLatDist=gamma memLat=338 memLatMin=270 memLatSd=50"`.
+- Design patches (none merged into `src/memsys.py`; apply with `git apply --directory=src data/designs/<name>.diff`):
+  - `fbid_final.diff`: final design of §2.
+  - `fbid_press.diff` (round 5, §6; includes `fbid_final.diff`): run with the `F` above plus `fbidPress=4 fbidIdle=4`
+    (replacing `fbidIdle=8`).
+  - `fbid_t1.diff` (round 6, §6.5; includes `fbid_press.diff`): run `t1a` with `F` plus
+    `fbidPress=4 fbidIdle=4 t2OverflowHold=30 xqWaitMax=32 fbidT1Win=16 dropT2Direct=false dropFree=false`
+    (replacing `fbidIdle=8 t2OverflowHold=60`).
+  - `earlier/`: earlier designs and the agent briefs (README there; written for the old layout under
+    `/opt/DRAMHiT/tools/uiCA`).
+- Figures: `reports/` (`scripts/draw_model.py` makes `model_schematic.png`, `scripts/plot_pebs.py` makes
+  `pebs_shape.png`, `scripts/an_sweep.py` makes `sweep_pad.png` + `data/sweep_pad.csv`).
+- Measurement: `scripts/setup_hbm.sh`, `scripts/build_native.sh`, `scripts/run_roi.sh`, `scripts/pebs.sh`, the run
+  sets `scripts/sweep_pad.sh`, `sweep_pad_nop.sh`, `smt_nop_runs.sh`; truth: `scripts/make_truth.py` ->
+  `data/xmax_ground_truth.json`; model vs truth: `test/compare.py` (`--padins nop`, `--only smtoff`, `--nosmt`).
+- uiCA changes for this study: `src/uiCA.py` `-smt` flag and a termination fix for long nop pads.

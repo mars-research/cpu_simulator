@@ -1,0 +1,5 @@
+unicorn
+setuptools
+matplotlib
+numpy
+plotly

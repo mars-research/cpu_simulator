@@ -1,0 +1,72 @@
+# Usage
+
+uiCA (uops.info Code Analyzer) extended with an execution-driven memory model, calibrated on a Xeon Max 9462
+(Sapphire Rapids + HBM). Set up first: `environment.md`. All commands run from the repo root.
+
+## Layout
+
+| path | what |
+|---|---|
+| `usage.md`, `environment.md` | how to run / how to set up |
+| `src/` | all source: the simulator (`uiCA.py` entry point, `memsys.py` memory model, `execstate.py` / `tracestate.py` execution-driven input, `instructions.py`, `microArchConfigs.py`, `facile.py`, `convertXML.py`, ...), the native programs (`bw_roi.c`, `steptrace.c`), the XED submodules (`XED-to-XML/`, `mbuild/`) |
+| `scripts/` | helpers: environment (`setup_env.sh`, `requirements.txt`), machine (`setup_hbm.sh`, `prefetch_control_hbm.sh`), native build (`build_native.sh`, `loops.py`), measurement (`run_roi.sh`, `pebs.sh`, `sweep_pad*.sh`, `smt_nop_runs.sh`), analysis of raw logs (`an_*.py`, `analyze.py`, `make_truth.py`), simulation helpers (`gen.sh`, `runcore.py`, `run_base.sh`), plots (`plot_pebs.py`, `draw_model.py`) |
+| `test/` | `compare.py` (model vs ground truth), `score.py` (69 trend laws), `test_execstate.py`, `test_rename_exec_alias.py`, `exec_kernels/`, `exec_probe.json` |
+| `reports/` | `MODEL_DESIGN.md` (fill-buffer model design rounds, open problems, next measurements), `xmax_data.md` (data behind each modelling decision), `METHOD.md` (how counters are measured and combined), `CHANGES.md` (changes vs upstream uiCA), figures (`*.png`) |
+| `data/` | `xmax_logs/` (every raw run), `xmax_ground_truth.json` (truth built from them), `designs/` (memory-model design patches, unmerged), `sweep_pad.csv`, `bw_roi_loops.s` (loops of the early runs' binary) |
+| `build/` | generated, ignored: `xed*.so`, `instrData/`, native binaries, uiCA kernels/states (`build/xmax/`), compare outputs |
+| `shell.nix` | pinned native toolchain (`environment.md`) |
+
+## Simulate
+
+    echo ".intel_syntax noprefix; l: add rax, rbx; add rbx, rax; dec r15; jnz l" > build/t.s
+    as build/t.s -o build/t.o
+    .venv/bin/python src/uiCA.py build/t.o -arch EMR          # -arch SKL, ICL, ... or all; -TPonly; -trace out.html
+
+With the memory model: `-state <state.json>` (initial registers and memory; format in the `src/execstate.py`
+docstring; example `test/exec_probe.json`), `-memJson <out.json>` (memory-model statistics), `-smt` (sibling
+hyperthread active: ROB / load / store buffers / IDQ halved). Options of upstream uiCA: `src/uiCA.py -h`.
+
+## Check the model against the Xeon Max truth
+
+    .venv/bin/python test/compare.py                          # core-only + misses, ~10 s; mean abs error
+    .venv/bin/python test/compare.py --only sweep             # pad sweep t0/t1 0..120 (--padins nop, --only smtoff)
+    .venv/bin/python test/compare.py --set nPRQ=12 prqMode=replay   # memsys overrides (src/memsys.py PRESETS)
+    bash scripts/run_base.sh $PWD X key=val ...; .venv/bin/python test/score.py build/xmax/compare_X -v   # trend-law score
+    git apply --directory=src data/designs/fbid_t1.diff      # try a design patch (reports/MODEL_DESIGN.md §6.5)
+
+Unit tests: `.venv/bin/python test/test_execstate.py`, `.venv/bin/python test/test_rename_exec_alias.py`.
+
+## Measure on the Xeon Max
+
+    scripts/setup_hbm.sh                                      # once per boot; `scripts/setup_hbm.sh check` to verify
+    scripts/build_native.sh                                   # pinned build + loop-layout check
+    BW_PFONLY=1 PAD=16 scripts/run_roi.sh t0 1 my_pfo_t0_p16  # -> data/xmax_logs/my_pfo_t0_p16.{out,core.perf,unc.perf}
+    python3 scripts/an_roi.py my_pfo_t0_p16 1                 # summary (also an_hint.py, an_pebs.py, an_sweep.py)
+    scripts/pebs.sh t0 16 pebs_my_t0_p16                      # PEBS latency samples -> data/xmax_logs/<tag>.lat
+    .venv/bin/python scripts/make_truth.py                    # rebuild data/xmax_ground_truth.json from the logs
+
+`run_roi.sh` env: `PAD`, `BW_PFONLY=1` (prefetch-only loop), `CORE=<events>` (3 fixed + at most 4 programmable),
+`BW_BIN=build/bw_roi_nop` (nop pads), `LOGS=<dir>`, `OVERWRITE=1` (an existing tag is refused otherwise),
+`FORCE=1` (skip the machine-state check). New runs land next to the committed ones in `data/xmax_logs/`; add them to
+`scripts/make_truth.py` to make them truth. Run sets behind the truth: `scripts/sweep_pad.sh`,
+`scripts/sweep_pad_nop.sh`, `scripts/smt_nop_runs.sh`. Counters per kind of run: `reports/METHOD.md`.
+
+## Ground truth (`data/xmax_ground_truth.json`)
+
+- `core_only`: prefetch-only t0 loop over 256 L1-resident lines, pad 0-48 dependent `add` per line: front end /
+  rename only (cycles per line, uop sources).
+- `pfo_t0_misses`: the same loop over 1 GiB on HBM (every prefetch misses), pads 0 / 16 / 48: cycles per line,
+  U and W (offcore occupancy), p (hwpf share), fb_full, xq_full, L1 fills per prefetch.
+- `pfo_sweep` / `pfo_sweep_nop`: t0 and t1, pads 0-120, `add` vs `nop` pad (same columns); `pfo_t0_replay`:
+  swpf_hit, fb_full_periods at pads 0 / 48 / 120.
+- `pfo_smtoff`: t0 pads 0 / 16 with the sibling hyperthread offline (full ROB; uiCA without `-smt`). All other
+  truth is SMT-on (sibling polling, structures halved: uiCA `-smt`, which compare.py passes automatically).
+- `pebs_smton`, `pebs_extra`: PEBS prefetch latency quantiles (dispatch -> FB grant); raw samples in
+  `data/xmax_logs/*.lat`.
+- `facts`: measured core-side constraints (top-down at pad 0, stall fractions, slots per cycle and uop drops with
+  SMT on / off, load-port uops per t0 ~1.01, t1 offcore share per prefetch, PEBS in-flight window in lines) and
+  the documented structure sizes the model uses.
+
+Log tags in `data/xmax_logs` (1 thread on 1 core unless `8x1` = 8 cores): `pfo` = prefetch-only, `hint` /
+`pfohint` = l2_rqsts.hwpf_miss / swpf_miss runs, `dld` = demand-load hit counts, `roi` = with demand load,
+`_p<N>` = pad N, `_hot` = L1-resident, `nop_` = nop pad, `smtoff_` = sibling offline, `pebs_*.lat` = PEBS samples.
