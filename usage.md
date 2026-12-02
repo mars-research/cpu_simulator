@@ -11,7 +11,7 @@ uiCA (uops.info Code Analyzer) extended with an execution-driven memory model, c
 | `src/` | all source: the simulator (`uiCA.py` entry point, `memsys.py` memory model, `execstate.py` / `tracestate.py` execution-driven input, `instructions.py`, `microArchConfigs.py`, `facile.py`, `convertXML.py`, ...), the native programs (`bw_roi.c`, `steptrace.c`), the XED submodules (`XED-to-XML/`, `mbuild/`) |
 | `scripts/` | helpers: environment (`setup_env.sh`, `requirements.txt`), machine (`setup_hbm.sh`, `prefetch_control_hbm.sh`), native build (`build_native.sh`, `loops.py`), measurement (`run_roi.sh`, `pebs.sh`, `sweep_pad*.sh`, `smt_nop_runs.sh`), analysis of raw logs (`an_*.py`, `analyze.py`, `make_truth.py`), simulation helpers (`gen.sh`, `runcore.py`, `run_base.sh`), plots (`plot_pebs.py`, `draw_model.py`) |
 | `test/` | `compare.py` (model vs ground truth), `score.py` (69 trend laws), `test_execstate.py`, `test_rename_exec_alias.py`, `exec_kernels/`, `exec_probe.json` |
-| `reports/` | `MODEL_DESIGN.md` (fill-buffer model design rounds, open problems, next measurements), `xmax_data.md` (data behind each modelling decision), `METHOD.md` (how counters are measured and combined), `CHANGES.md` (changes vs upstream uiCA), figures (`*.png`) |
+| `reports/` | `DESIGN.md` (fill-buffer model design rounds, open problems, next measurements), `DATA.md` (data behind each modelling decision), `NOTE.md` (how counters are measured and combined), `CHANGES.md` (changes vs upstream uiCA), figures (`*.png`) |
 | `data/` | `xmax_logs/` (every raw run), `xmax_ground_truth.json` (truth built from them), `designs/` (memory-model design patches, unmerged), `sweep_pad.csv`, `bw_roi_loops.s` (loops of the early runs' binary) |
 | `build/` | generated, ignored: `xed*.so`, `instrData/`, native binaries, uiCA kernels/states (`build/xmax/`), compare outputs |
 | `shell.nix` | pinned native toolchain (`environment.md`) |
@@ -32,7 +32,7 @@ hyperthread active: ROB / load / store buffers / IDQ halved). Options of upstrea
     .venv/bin/python test/compare.py --only sweep             # pad sweep t0/t1 0..120 (--padins nop, --only smtoff)
     .venv/bin/python test/compare.py --set nPRQ=12 prqMode=replay   # memsys overrides (src/memsys.py PRESETS)
     bash scripts/run_base.sh $PWD X key=val ...; .venv/bin/python test/score.py build/xmax/compare_X -v   # trend-law score
-    git apply --directory=src data/designs/fbid_t1.diff      # try a design patch (reports/MODEL_DESIGN.md §6.5)
+    git apply --directory=src data/designs/fbid_t1.diff      # try a design patch (reports/DESIGN.md §6.5)
 
 Unit tests: `.venv/bin/python test/test_execstate.py`, `.venv/bin/python test/test_rename_exec_alias.py`.
 
@@ -49,7 +49,7 @@ Unit tests: `.venv/bin/python test/test_execstate.py`, `.venv/bin/python test/te
 `BW_BIN=build/bw_roi_nop` (nop pads), `LOGS=<dir>`, `OVERWRITE=1` (an existing tag is refused otherwise),
 `FORCE=1` (skip the machine-state check). New runs land next to the committed ones in `data/xmax_logs/`; add them to
 `scripts/make_truth.py` to make them truth. Run sets behind the truth: `scripts/sweep_pad.sh`,
-`scripts/sweep_pad_nop.sh`, `scripts/smt_nop_runs.sh`. Counters per kind of run: `reports/METHOD.md`.
+`scripts/sweep_pad_nop.sh`, `scripts/smt_nop_runs.sh`. Counters per kind of run: `reports/NOTE.md`.
 
 ## Ground truth (`data/xmax_ground_truth.json`)
 

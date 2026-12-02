@@ -1,5 +1,5 @@
 """Builds data/xmax_ground_truth.json from the raw perf logs in data/xmax_logs (Xeon Max 9462, 1 thread on 1 core,
-HBM, prefetchers off; see reports/xmax_data.md). Per test: cycles per line and the counters per line / per
+HBM, prefetchers off; see reports/DATA.md). Per test: cycles per line and the counters per line / per
 cycle used to check the model. Lines = offcore_requests.data_rd (misses) or instructions / (8 + pad) (hot)."""
 import json, os
 L = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../data/xmax_logs')
@@ -101,7 +101,7 @@ out['pebs_smton'] = {'t0': {0: lat('pebs_t0_p0'), 16: lat('pebs_t0_p16')}}
 out['pebs_extra'] = {'nop_t0_p16': lat('pebs_nop_t0_p16'), 't1_p0': lat('pebs_t1_p0'), 't1_p32_weak': lat('pebs_t1_p32')}
 
 # Core-side facts at pad 0 (t0, add pad) and constants the model takes from documentation; see
-# reports/MODEL_DESIGN.md section 1. Per line = per offcore_requests.data_rd (one per t0 at these pads).
+# reports/DESIGN.md section 1. Per line = per offcore_requests.data_rd (one per t0 at these pads).
 facts = {}
 v = perf('issue_t0_p0_1x1'); s = v['topdown.slots_p']                 # SMT on (sibling polling), no multiplexing
 facts['topdown_p0_smton'] = {'log': 'issue_t0_p0_1x1', 'slots_per_cycle': s / v['cycles'],

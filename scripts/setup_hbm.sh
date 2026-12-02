@@ -12,7 +12,7 @@
 #   core frequency  min = max = FREQ_KHZ (2.7 GHz: perf shows cycles / ref-cycles = 1.00 at 2.69-2.70 GHz)
 #   turbo           off (intel_pstate/no_turbo = 1)
 #   C-states        every cpuidle state disabled on every cpu. This is why the idle sibling hyperthread never halts
-#                   and the ROB / load / store buffers stay split in half (MODEL_DESIGN.md §1): it is part of the
+#                   and the ROB / load / store buffers stay split in half (DESIGN.md §1): it is part of the
 #                   ground truth, not just noise control. Single-thread-per-core truth: offline the sibling.
 #   prefetchers     MSR 0x1a4 = 0x2f on every cpu (prefetch_control_hbm.sh: 0xf leaves one running on this part)
 #   hugepages       HUGE_PAGES (4096) 2 MiB pages on each node in HUGE_NODES (2) = 8 GiB, enough for 8 x 1 GiB

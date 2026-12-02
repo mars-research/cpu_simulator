@@ -1,4 +1,4 @@
-# Earlier fill-buffer designs (see ../../MODEL_DESIGN.md for scores)
+# Earlier fill-buffer designs (scores: reports/DESIGN.md)
 
 Diffs are against memsys.py / uiCA.py of the tree at the time; they may not apply cleanly to the current tree.
 

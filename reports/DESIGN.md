@@ -1,13 +1,22 @@
-# Xeon Max L1 fill-buffer model: design rounds, what fits, what controls what (2026-11-25)
+# Xeon Max L1 fill-buffer model: design rounds, what fits, what controls what (2026-11-25..12-01)
+
+**Status (re-checked 2026-12-02 on the current tree).** Best design: `t1a` (§6.5), patch
+`data/designs/fbid_t1.diff`, **not merged**: `src/memsys.py` still defaults to `prqMode=claim7` (CORE 2.28,
+6/39 scoreable laws). Re-scored today with `scripts/run_base.sh` + `test/score.py`: `t1a` CORE 0.68 / 0.69, PEBS
+0.56 / 0.58, 47 / 49 laws (seeds 1 / 2), and the "current tree" row CORE 2.15: identical to the table. Rounds are
+kept in order; where a later round changed a conclusion, the earlier section says so. Open problems: §6.5 "Still
+wrong after t1a" (supersedes §4, annotated below). Next measurements: §6.6.
 
 Prefetch-only loop (1 thread, HBM, HW prefetchers off), pads 0..120 (`add` and `nop`), prefetcht0 / prefetcht1,
 SMT on (sibling polling, the default truth) and off. Scorer: 69 "trend laws" with tolerances from run-to-run noise
 (`test/score.py`); CORE = mean over 14 law families (lower is better; ground truth vs itself 0.02),
 PEBS = latency-distribution laws. Seed noise: CORE ±0.08, PEBS ±0.3. All scores below were re-run independently.
+The PEBS laws need the per-request latency lists that the design patches add to `src/memsys.py`; on an unpatched
+tree `test/score.py` skips them (30 of the 69 laws), so the first row's PEBS and law count need that instrumentation.
 
 | model | CORE | PEBS | laws passed |
 |---|---|---|---|
-| current tree (`prqMode=replay nPRQ=16 replayDelay=2`, with `-smt`) | 2.15 | 0.84 | 13/69 |
+| tree's memsys with `prqMode=replay nPRQ=16 replayDelay=2` (default is `claim7`), `-smt` | 2.15 | 0.84 | 13/69 |
 | design S: FB-ID binding | 1.60 | 0.77 | 29/69 |
 | r3a hcap: homeless threshold | 1.26 | 0.74 | 35/69 |
 | r3b K16: S + new-miss window + idle steal | 1.07 | 0.73 | 41/69 |
@@ -52,6 +61,8 @@ gamma memory latency (`memLat=338 memLatMin=270 memLatSd=50`), uiCA `-smt` for S
 
 ## 3. How close (final design, seed 1; model / measured)
 
+For the §2 design. Rounds 5-6 changed the t0 mid-pad and t1 rows: current numbers in the §6.3 / §6.5 tables.
+
 | case | cycles/line | U | p | fb_full |
 |---|---|---|---|---|
 | t0 pad 0 | 11.67 / 11.24 | 28.9 / 30.1 | .84 / .83 | .92 / .93 |
@@ -73,31 +84,30 @@ Pad-0 extras, SMT on: swpf_hit .264 / .257; xq_full .14 / .16; PEBS p50 198 / 21
 **Close:** throughput and U for t0 and t1 at all pads ≤ 96; the pad-0 p floor in both SMT modes; fb_full at pad 0 and
 16; swpf_hit at pad 0; the SMT on/off shift; add = nop; the PEBS shape at pads 0 and 16.
 
-## 4. What is missing or wrong in the simulator
+## 4. What is missing or wrong in the simulator (after round 4; status after round 6 in brackets)
 
 1. **p and fb_full too high at pads 32–80** (pad 64: p .59 vs .37). The threshold window keeps favouring new
    misses (and so keeps homeless requests waiting) after the backlog is gone. K16 tracked this range better, so the threshold rule is too rigid; the real
-   rule probably depends on occupancy more smoothly.
+   rule probably depends on occupancy more smoothly. [Mostly fixed by the push watermark, §6.3: pad 64 p .42 / .37.
+   Still wrong at pads 72–88: p .36–.38 vs .26–.31.]
 2. **FB grant order.** In every design, homeless grants are far from program order (13–28 % go to the oldest), so the
    ROB head waits 100–400 cycles and retirement and t0 arrival come in bursts. This makes the fb_full off-windows too
    long (8–50 vs ~4 cycles) and periods too few. Core-side fixes were ruled out: SMT allocation alternation breaks the
    core-only calibration (7.5 % → 80.6 %); retire alternation doesn't help. Strict oldest-first is ruled out by the
-   PEBS shape. The real rule is "mostly in order but not FIFO", and it isn't found yet.
+   PEBS shape. The real rule is "mostly in order but not FIFO", and it isn't found yet. [Open. §6.1: ordering alone
+   cannot fix it, because per-FB disorder stands in for missing back-pressure; fb_full periods still too few.]
 3. **t1 at pad 0:** too homeless (p .89 vs .71), XQ saturated; t1 drops (8 %) are not modelled in a way that fits.
+   [Improved by `t1a`, §6.5: p .81, drops .90 vs .92 offcore requests per prefetch, in a steady state. Open: the t1
+   PEBS shape and pad 24.]
 4. **Pads ≥ 112:** 7–10 % too slow in every design. This is a core / front-end issue: rename-exec 0.25 cycles per add
-   vs 0.21 measured, from the core-only check.
-5. **SMT off:** PEBS p99 too long (981 vs 744); swpf_hit too low (.37 vs .47); pad-16 p .76 vs .82.
+   vs 0.21 measured, from the core-only check. [Open.]
+5. **SMT off:** PEBS p99 too long (981 vs 744); swpf_hit too low (.37 vs .47); pad-16 p .76 vs .82. [Open; the SMT-off
+   PEBS truth has only ~1.3–2k samples per point (§6.6 item 6), so its p99 is itself uncertain.]
 6. **Unmeasured inputs the model depends on:** the memory-latency spread (the biggest single sensitivity); the
-   meaning of `L1_HOMELESS_THRESHOLD`; whether homeless t1s count toward the same threshold.
-7. **Core-only (L1-resident) error 7.5 %:** separate front-end issue, untouched.
+   meaning of `L1_HOMELESS_THRESHOLD`; whether homeless t1s count toward the same threshold. [Open: §6.6 items 2, 4, 5.]
+7. **Core-only (L1-resident) error 7.5 %:** separate front-end issue, untouched. [Open; still 7.5 % on 2026-12-02.]
 
-## 5. Suggested next measurements
-
-(Superseded by the prioritised list in §6.6.)
-
-- **Memory-latency distribution**, e.g. PEBS on demand loads at low load. This is the most load-bearing unmeasured input.
-- **The threshold's semantics:** vary the number of t0s in flight at fixed pad, by limiting the in-flight window with SMT on and off or with a nop count, to see if the direct floor is a fixed FB count.
-- **t1 PEBS at pads 0–16 (re-run; the pad-32 run was perturbed) and t1 swpf_hit,** to pin down the t1 path.
+## 5. (Next measurements after round 4: superseded by §6.6 and removed.)
 
 ## 6. Round 5 (2026-11-30): queue policy and the push watermark
 
@@ -285,7 +295,7 @@ are too few); t0 pad-0 PEBS p99 25 % (on) / 34 % (off) too long; the core too sl
 `t1a` still uses the random fallback tag of §6.1; the deterministic least-filled tag of §6.4 has not been scored with
 the full law set.
 
-### 6.6 What to measure next (when the Xeon Max is available)
+### 6.6 What to measure next
 
 In priority order. Each item names the model question it settles. Counters as in `scripts/` (`pebs.sh`,
 `run_roi.sh`); record PEBS and the counters **in the same run** where possible.
@@ -305,9 +315,13 @@ In priority order. Each item names the model question it settles. Counters as in
    (K) and where the light-load push regime (`fbidPress`) starts.
 5. **Mixed t0 / t1 loop** (needs a new loop variant: alternate t0 and t1 lines) at pads 0 and 32 with the same counters. Settles whether homeless
    t1s count toward the same threshold as t0 and whether t1s share the per-FB wake-up with t0s.
-6. **PEBS sample counts:** the SMT-off and later-batch PEBS runs have ~100× fewer samples than the first batch at the
-   same period (10007); the script is unchanged, so check the `perf record` output (lost samples, throttling, the
-   `ldlat` value) before relying on them.
+6. ~~PEBS sample counts~~ **Resolved 2026-12-02.** The later batch (`pebs_smton_*`, `pebs_smtoff_*`, `pebs_nop_*`)
+   was taken at the script's period 10007 (~1.7k samples per run); the first batch (`pebs_t0_*`, `pebs_t1_*`, ~150–
+   230k) matches period 101. Re-measured t0 pad 0: 1,710 samples at 10007 and 163k at 101 (4 % slower), with the same
+   distribution as both batches (p50 218 / 219 / 229, p99 505 / 513 / 517 for first batch / later batch / today).
+   So the later batch is unbiased but thin: about 17 samples above p99, so treat its p99 (the SMT-off and nop PEBS
+   laws) as uncertain by roughly ±5 %. `scripts/pebs.sh` now defaults to period 101; re-running the SMT-off and nop PEBS points at 101
+   would firm up those laws.
 
 ## Files
 

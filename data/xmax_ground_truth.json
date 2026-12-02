@@ -1,5 +1,5 @@
 {
- "_doc": "Builds data/xmax_ground_truth.json from the raw perf logs in data/xmax_logs (Xeon Max 9462, 1 thread on 1 core,\nHBM, prefetchers off; see reports/xmax_data.md). Per test: cycles per line and the counters per line / per\ncycle used to check the model. Lines = offcore_requests.data_rd (misses) or instructions / (8 + pad) (hot).",
+ "_doc": "Builds data/xmax_ground_truth.json from the raw perf logs in data/xmax_logs (Xeon Max 9462, 1 thread on 1 core,\nHBM, prefetchers off; see reports/DATA.md). Per test: cycles per line and the counters per line / per\ncycle used to check the model. Lines = offcore_requests.data_rd (misses) or instructions / (8 + pad) (hot).",
  "core_only": {
   "0": {
    "log": "fe_t0_p0_hot",

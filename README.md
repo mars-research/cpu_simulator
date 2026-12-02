@@ -16,7 +16,7 @@ against measurements on a Xeon Max 9462 (HBM). Start here:
 - `environment.md`: setup (`scripts/setup_env.sh` for the simulator, `scripts/build_native.sh` for the native
   programs, `scripts/setup_hbm.sh` for the machine).
 - `usage.md`: repo layout, how to simulate, check the model against the ground truth, and measure.
-- `reports/MODEL_DESIGN.md`: state of the memory model; `reports/CHANGES.md`: changes vs upstream uiCA.
+- `reports/DESIGN.md`: state of the memory model; `reports/CHANGES.md`: changes vs upstream uiCA.
 
 Upstream web interface: [uiCA.uops.info](https://uiCA.uops.info).
 

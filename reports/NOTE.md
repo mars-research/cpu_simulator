@@ -1,7 +1,10 @@
-# LFB / XQ rules on Xeon Max 9462 (SPR HBM): method and first results
+# LFB / XQ rules on Xeon Max 9462 (SPR HBM): measurement method and findings (2026-11-19..24)
+
+A lab notebook, in the order the runs were made: later sections answer questions left open in earlier ones (marked
+**Answered**). The measured numbers stand; the model built on them, and its current state, is in `DESIGN.md`.
 
 Goal: find the rules the core follows when it sends L1 misses (demand loads, prefetcht0, prefetcht1) to memory, and
-build them into an emulator (tools/uiCA). Each rule says which structure a request holds, for how long, and what
+build them into the simulator (`src/memsys.py`). Each rule says which structure a request holds, for how long, and what
 happens when that structure is full.
 
 ## 1. Method: account for every request's path
@@ -35,7 +38,7 @@ in-flight count without a free parameter.
   fifo lists). Counting starts 1 s after the start barrier and stops when the first worker leaves its loop.
   Build: `scripts/build_native.sh` (`gcc -O3 -march=native -DRANDOM bw_roi.c -lpthread -lnuma` inside the pinned toolchain
   `shell.nix`; `-DPAD_NOP` gives `bw_roi_nop`). The compiler matters: see `shell.nix` and `loops.py --check`.
-- `run_roi.sh <inst> <ncores> <tag>` runs two perf processes that share the ROI:
+- `scripts/run_roi.sh <inst> <ncores> <tag>` runs two perf processes that share the ROI:
   - core events: `-C <worker cpus>`, 3 fixed + **at most 4 programmable** events (more than that rotates on this
     machine; the NMI watchdog holds one counter). Choose the list with `CORE=...`.
   - uncore events: `-a --per-socket`, HBM CAS on all 32 boxes (`event=0x05,umask=0xcf` reads,
@@ -45,7 +48,8 @@ in-flight count without a free parameter.
 - Workload: `-m 1gb -pattern n0a2t8 -inst {t0|t1} -lookahead 64 -mode r`: 8 physical cores (CPUs 0,2,...,14,
   hyperthread siblings idle), random lines on HBM node 2. Per line: crc32 hash, prefetch line i+64, demand load
   line i.
-- Machine state: hardware prefetchers off (MSR 0x1a4 = 0x2f; was 0x20), turbo off, uncore set to 2.5 GHz.
+- Machine state (`scripts/setup_hbm.sh`): hardware prefetchers off (MSR 0x1a4 = 0x2f; boot default 0x20), turbo off,
+  core 2.7 GHz fixed, C-states off; uncore 2.5 GHz (firmware).
 
 Calculated quantities (Σ = total over the ROI and the worker CPUs):
 
@@ -106,14 +110,18 @@ Calculated quantities (Σ = total over the ROI and the worker CPUs):
 4. **For t1, about 0.7 % of prefetches appear in neither L2 counter** (sum 0.993). They may have been dropped
    (EMR showed prefetcht2 drops when there is neither an FB nor an L2 slot). One run, so not yet a firm finding.
 
-### Not yet known
-- What decides the split: 82 % against fb_full 94 % for t0.
+### Not yet known (at this point)
+- What decides the split: 82 % against fb_full 94 % for t0. **Answered** (`DESIGN.md` §1): p is one function
+  of fb_full across pads, hints and SMT modes, saturating at 0.83; modelled by the homeless threshold K.
 - Where an early-sent t0 waits for its FB, and what caps the number waiting (about 9 per core): the load buffer,
   the ROB (512 / 14 instructions per line ≈ 36 lines), or the L2 miss queue. EMR evidence: the waiting uop is not
   re-dispatched, waits outside the RS, and blocks retirement. A t0 completes only once it owns an FB; a t1
-  completes once its request has been sent.
+  completes once its request has been sent. **Answered**: the waiting uop holds its load-buffer / ROB entry, and the
+  in-flight window is set by the ROB (halved with SMT on; PEBS window 44 vs 75 lines, `DESIGN.md` §1). A t1 also
+  waits for an FB (item 21 below).
 - Whether fill buffers are handed out one at a time or in batches (`l1d_pend_miss.fb_full_periods` gives how long
-  each full episode lasts).
+  each full episode lasts). **Answered** (`pfo_t0_replay` truth, `fbper_*` runs): at saturation each direct miss
+  follows one ~4-cycle free-FB window (one at a time).
 
 ## 4. Facts so far (session of 2026-11-19)
 
@@ -129,7 +137,8 @@ Measured (8x1, random HBM reads, HW prefetchers off, core 2.694 GHz, one run eac
 5. Every t1 line reaches L2 (97 % of demand loads are L2 hits). HBM lines per prefetch: 0.985-0.988 for both.
 6. fb_full 94 % (t0) vs 63 % (t1); xq.full 0 % vs 18 %.
 
-Inferred (from measurements + fbmodel.py):
+Inferred (from measurements + `fbmodel.py`, a standalone FB queueing model used before the simulator had one;
+removed 2026-12-02, in git history):
 7. A t1 that gets an FB at dispatch holds it for about the whole trip (until the line is in L2). With a short hold
    the FBs would hardly ever be full, giving p = 0 instead of 0.59.
 8. FB arbitration matters. Waiters first cannot reproduce t0. New requests first reproduces throughput and U for
@@ -139,8 +148,10 @@ Inferred (from measurements + fbmodel.py):
     So an overflowed t1 must wait for something before it can retire. An FB is the simplest candidate, but not
     yet shown.
 
-Open: (a) the order in which a freed FB goes to old vs new requests; (b) what an overflowed t1 waits for, and for
-how long. Next measurement: PEBS dispatch-to-completion latency of t0 / t1 at 8x1.
+Open at this point: (a) the order in which a freed FB goes to old vs new requests; (b) what an overflowed t1 waits
+for, and for how long. **Answered**: (b) by PEBS, item 21 (it waits for an FB); (a) is still open as a hardware fact:
+the model's answer is the FB-ID tag with a new-miss window (`DESIGN.md` §2, §6.3), and the grant order is
+"mostly in order but not FIFO" (`DESIGN.md` §4.2).
 
 ### Prefetch-only t1 (`BW_PFONLY=1`, no demand load; `pfo_t1_8x1`, `pfohint_t1_8x1`)
 11. Without the demand load, t1 gets 127.7 GB/s (vs 98.9), U = 36.1 in flight per core (vs 28.7), W = 144 ns.
@@ -149,8 +160,7 @@ how long. Next measurement: PEBS dispatch-to-completion latency of t0 / t1 at 8x
     demand load). Not yet ruled out: L2 hits (`l2_rqsts.swpf_hit`).
 13. fb_full 96 % with no demand loads at all (`l1d.replacement` = 0), so `l1d_pend_miss.fb_full` also counts
     prefetches waiting for an FB. But xq.full is 94 % too, so this does not yet show whether an overflowed t1
-    waits for an FB or the FBs are held because the XQ is full. Next: prefetch-only t1 with padding (lower
-    issue rate, XQ not full) and see whether fb_full stays high.
+    waits for an FB or the FBs are held because the XQ is full. **Answered** by the padded runs: items 21-22.
 
 ### Prefetch-only t0 (`pfo_t0_8x1`, `pfohint_t0_8x1`)
 14. Prefetch-only t0: 111.9 GB/s, U = 33.0 (vs 24.6 with the demand load), W = 150 ns, fb_full 94 %, xq.full 21 %.
@@ -158,7 +168,7 @@ how long. Next measurement: PEBS dispatch-to-completion latency of t0 / t1 at 8x
 15. Measured: an overflowed t0 comes back for an FB. With no demand load only the t0 can fill L1, and every t0
     does (1.001), although 84 % left without an FB. No t0 is dropped (t1 drops about 8 % when xq.full is 94 %).
 16. Removing t0's demand load (an L1 hit, no FB) raises U from 24.6 to 33.0, so FBs were not the only limit.
-    Hypothesis, not tested: the ROB window. A waiting t0 blocks retirement; 512 / 14 = 36 iterations fit with
+    Hypothesis at this point: the ROB window (**confirmed** by the SMT A/B, `DESIGN.md` §1). A waiting t0 blocks retirement; 512 / 14 = 36 iterations fit with
     the demand load vs 512 / 8 = 64 without.
 17. Prefetch-only, t1 still beats t0: 249 vs 219 M lines/s per core (U 36.1 vs 33.0).
 
@@ -197,7 +207,9 @@ pad 16 -> 9.9 cycles/line, pad 32 -> 13.7; t0: pad 16 -> 16.8). Cycles per line 
     sample's path, so the waiting 33 % are matched to the 42 % overflowed by size only.
 22. t1 drops (sum < 1) only when the XQ is saturated (8 % at xq.full 92 %, 0 % at 62 % and 0 %).
 23. Measured t0 wait: median 218 cycles (no pad), consistent with the 180 derived from the 8x1 FB budget and EMR's 150.
-Caveat: PEBS slowed the runs by 3-5 % (19 % for t1 p32).
+Caveat: PEBS slowed the runs by 3-5 % (19 % for t1 p32; that run was also perturbed by another job: treat it as
+weak). PEBS settings: `scripts/pebs.sh`; the period of these runs was not recorded, but their sample density matches period
+101 (re-measured 2026-12-02: 163k samples per 6 s ROI at 101, 1.7k at 10007, same latency distribution).
 
 ## 5. FB occupancy model: from hold time to U (Little's law)
 
@@ -241,14 +253,10 @@ For t1, a short h lowers H, so λ and U rise. This is the current explanation of
 4. H_d = W for t1 is not measured. One constraint from t1 p32 (0.577 H_d + 0.423 H_o <= 16 x 13.7 = 219) fits both
    H_d = W with H_o <= 77, and H_d <= ~168 with H_o = W - w. Open.
 
-### Toy check (`fbmodel.py`, F = 4, W = 40, r = 4, ROB 4 iterations, issue every 4 cycles, prefetch-only, h = 4)
-| | p | H | busy entries | cycles/line | U = busy W / H | model U |
-|---|---|---|---|---|---|---|
-| t1 | 0.64 | 0.36 x 40 + 0.64 x 4 = 17 | 3.5 | 4.8 | 8.2 | 8.3 |
-| t0 | 1.00 | 44 - w (avg w = 22) = 22 | 4.0 | 5.6 | 7.2 | 7.1 |
-
-Trace an example: `python3 -c "import fbmodel as m; m.run('t1',pfonly=1,F=4,W=40,r=4,C=1000,R=4,c0=4,t1late=4,cycles=1030,warm=0,trace=(1000,1029))"`
-(`trace=(from, to)` prints each event with the FB contents, `*` = entry granted after overflow; `pfonly=1` = no demand load.)
+### Toy check
+`fbmodel.py` (removed; git history) reproduced the two equations on a 4-FB toy (t1: U 8.2 by the formula vs 8.3
+simulated; t0: 7.2 vs 7.1). The same quantities are now in the simulator's statistics (`src/memsys.py` summary:
+p, H_d, H_o, U, W).
 
 ## 6. Overflow ("homeless") path: patent US9934149 and what our data says (2026-11-24)
 
@@ -308,7 +316,8 @@ independent pad adds) until the ROB fills. A t0 does not wait for its data befor
 | user rule: FB, else PRQ, else stall; uop done at FB grant; j = 4..16 | 14-24 % | p = 1.0 at every pad (freed FBs go to homeless misses first) |
 | claim 6 + L2-driven fill: PRQ freed at XQ pickup, fill takes an FB only when data is in L2 (j = 16) | 33 % | p right within ~.07 up to pad 56, but t0 becomes XQ-bound (U = 36, ~9 cycles/line at pads 0-32) and the FB is almost never full above pad 32 (fill holds an FB only ~11 cycles) |
 
-### Candidate next
-Mechanism 2 as a model option: the PRQ is freed at XQ pickup (keeps p right); a freed FB is reserved for a waiting
-homeless miss and held until L2 pushes the line, so an overflowed t0 costs an FB from reservation to data arrival.
-Open: the arbitration between a homeless reservation and a new miss for a freed FB.
+### Outcome
+Mechanism 2 (reserved FB) became the FB-ID design: a homeless request is tagged with a busy FB and takes it when it
+frees, with a threshold and a new-miss window for the arbitration this patent leaves open (`prqMode=fbid`,
+`DESIGN.md` §2), and at light load a push from L2 (§6.3). The variants in the table above remain in
+`src/memsys.py` (`prqMode=claim7` default, `claim6`, `replay`); the FB-ID designs are patches in `data/designs/`.

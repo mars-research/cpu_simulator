@@ -6,13 +6,18 @@ Program: `src/bw_roi.c` (from DRAMHiT `lfb_rules`; built `-O3 -march=native -DRA
 prefetch-only loop (`BW_PFONLY=1`): per iteration `prefetcht0` of line crc32(seed, i + 64) & mask, then PAD
 dependent `add $1, reg`. Counters with `perf stat` over a region of interest (perf `--control fifo`, enabled 1 s
 after the start barrier, disabled when the worker leaves its loop); every event counted 100 % of the time.
-Raw logs: `data/xmax_logs/<tag>.{out,core.perf,unc.perf}` (copied from DRAMHiT `lfb_rules/logs`; new runs: `scripts/run_roi.sh`). Collected 2026-11-19/20.
+Raw logs: `data/xmax_logs/<tag>.{out,core.perf,unc.perf}` (copied from DRAMHiT `lfb_rules/logs`; new runs: `scripts/run_roi.sh`).
+This file covers the first runs (2026-11-19/20): the core calibration (§1) and the first miss runs (§2). The later
+runs (pad sweeps 0-120, nop pads, SMT off, PEBS; 2026-11-23..28) are described in `NOTE.md` §4 and
+`scripts/make_truth.py`, and the model built on them in `DESIGN.md`.
 
 The compiled loop (gcc), pad 0, 8 instructions / 7 fused uops:
 
     mov rax, r15; crc32 rax, rdx; and rax, rsi; shl rax, 6; inc rdx; prefetcht0 [rdi + rax]; cmp rdx, rcx; jne
     (pad N: the N adds follow the prefetch; loop start offsets in a 64-byte line: pad 0/8: 48, 16: 16, 24: 8,
-    32: 32, 48: 24 -> uiCA -alignmentOffset)
+    32: 32, 48: 24 -> uiCA -alignmentOffset. These are the offsets of this early binary, built from `bw_roi.c` as of
+    commit cd58b8b (`data/bw_roi_loops.s`). The sweep runs used the current `bw_roi.c`, whose loops sit at other
+    offsets: `scripts/make_truth.py` OFF / OFFNOP; `scripts/loops.py` prints them for any build.)
 
 The uiCA kernels with the same instructions and order: `scripts/gen.sh`.
 
@@ -37,7 +42,8 @@ Facts used:
 - each extra dependent `add reg, 1` costs 0.206 cycles (about 4.85 per cycle; uops.info: 0 uops, executed at
   rename) -> `renameExecWidth = 4` (best of 4 / 5 / fractional 4.6-4.85).
 
-uiCA (`-arch EMR -alignmentOffset <real> -state`, 256 warm lines), cycles/line:
+uiCA (`-arch EMR -alignmentOffset <real> -state`, 256 warm lines), cycles/line (adopted row re-checked 2026-12-02 with
+`test/compare.py --only core`: unchanged, 7.5 %):
 
 | configuration | 0 | 8 | 16 | 24 | 32 | 48 | mean abs error |
 |---|---|---|---|---|---|---|---|
@@ -68,17 +74,16 @@ every prefetcht0 fills L1 (l1d.replacement 1.001): a prefetcht0 that finds the F
 an L2 "hardware prefetch") and later fills L1, so it must get an FB later -> the FB overflow rule of `memsys.py`.
 `l1d_pend_miss.pending` reads 0.008 per cycle on the prefetch-only loop: it does not count prefetch FBs.
 
-Model (`memsys.py` preset `XMAX_hbm`, adopted core), prefetch-only t0, 3000 lines, pads 0 / 16 / 48:
+Model, prefetch-only t0, pads 0 / 16 / 48 (re-run 2026-12-02; the sweep truth of the same loop, measured later, is
+11.2 / 17.1 / 21.2 cycles/line and U 30.1 / 21.2 / 15.7). The 2026-11-20 model this section first reported
+(`nOverflow`, `fbArb` variants, best 14 % error) was replaced by the PRQ model now in `src/memsys.py`, and then by the
+FB-ID designs in `data/designs/` (`DESIGN.md`):
 
-| nOverflow, fbArb | cycles/line | U | p | fb_wait (cf. fb_full) | mean error (cycles/line and U) |
-|---|---|---|---|---|---|
-| measured | 11.1 / 16.9 / 22.2 | 29.3 / 19.1 / 16.7 | .83 / .73 / .53 | .93 / .88 / .65 | |
-| 8, old | 14.6 / 15.0 / 20.5 | 22.1 / 21.4 / 15.8 | .33 / .34 / .47 | 1.00 / 1.00 / .95 | 15 % |
-| 12, old | 12.8 / 14.0 / 18.8 | 25.6 / 23.0 / 17.3 | .43 / .47 / .63 | 1.00 / 1.00 / 1.00 | 14 % |
-| 16, old | 11.4 / 13.3 / 17.5 | 28.7 / 24.6 / 18.6 | .49 / .58 / .76 | 1.00 / 1.00 / 1.00 | 15 % |
-| 16, new | 11.3 / 13.8 / 17.2 | 28.6 / 23.4 / 18.9 | .49 / .50 / .74 | 1.00 / 1.00 / 1.00 | 14 % |
-| 20, old | 10.5 / 12.3 / 16.1 | 31.1 / 26.4 / 20.3 | .53 / .67 / .87 | 1.00 / 1.00 / 1.00 | 21 % |
-| unlimited, old | 8.9 / 9.3 / 14.2 | 85.2 / 34.9 / 22.9 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 | 69 % |
+| model | cycles/line | U | p | fb_full (model signal) |
+|---|---|---|---|---|
+| measured (this section) | 11.1 / 16.9 / 22.2 | 29.3 / 19.1 / 16.7 | .83 / .73 / .53 | .93 / .88 / .65 |
+| `src/memsys.py` default (`prqMode=claim7`), `test/compare.py` | 10.9 / 13.2 / 17.4 | 30.0 / 24.7 / 18.7 | 1.00 / 1.00 / 1.00 | 1.00 / 1.00 / 1.00 |
+| best design `t1a` (`data/designs/fbid_t1.diff`, `DESIGN.md` §6.5, seed 1) | 11.2 / 16.8 / 20.7 | 29.4 / 20.3 / 16.4 | .84 / .74 / .53 | .96 / .89 / .63 |
 
-Open: the model's FBs are busy every cycle at every pad and its p rises with pad; measured fb_full and p fall with
-pad, and the real loop slows more with pad than the model (pad 48: 22.2 vs 17.5 cycles/line).
+The default model still has the failure this section first found: every miss overflows (p = 1) and the FBs are
+always full, so it is too fast at pads 16-48. `t1a` fixes it (within 3 % at these pads), but it is not merged.
