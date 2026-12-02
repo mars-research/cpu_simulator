@@ -404,6 +404,38 @@ cycles per iteration in them):
   labelled direct / homeless from the FB state δ cycles before its dispatch (δ = 2–12). It moves PEBS ≤ 8 the right
   way at light load but does not shorten the waits, and at δ ≥ 8 it breaks pad 0 (10.9–12.4 vs 8.96 cycles).
 
+### 6.8 ROB-window test (2026-12-02): does a not-done t1 block retirement?
+
+Figures: `reports/t1_pebs.png`, `reports/t1_lbr.png`, `reports/t1_window.png` (`scripts/plot_t1.py`). Runs:
+`scripts/t1_smtoff_runs.sh` (sibling cpu64 offline: ROB 512 instead of 256; PEBS, counters, L1-resident speed and LBR
+at pads 0 / 16 / 32 / 48), plus SMT-on LBR at pads 8 and 24.
+
+If the retire stalls are a t1 that is not done sitting at the ROB head, a larger window must shift the LBR gap tail
+left by the window change, with the memory side unchanged: share(gap_off > g) ≈ share(gap_on > g + Δwin). Window
+(cycles) ≈ ROB entries / uops per line (7 + pad) × L1-resident cycles per line.
+
+- **Same pad, SMT on vs off, is not a clean test.** The full ROB speeds the core up (L1-resident 9.24 vs 12.07 cycles
+  at pad 48) and loads memory harder (pad 32: xq_full .85 vs 0; PEBS mean 32 vs 21).
+- **Pairs matched on the counters** (cycles, fb_full, xq_full, p within a few %): SMT on pad 8 ~ SMT off pad 32,
+  and SMT on pad 24 ~ SMT off pad 48.
+
+| pair | Δwin (estimate) | best-fit tail shift | stall cycles per iteration (gaps ≥ 20), on → off |
+|---|---|---|---|
+| on pad 8 / off pad 32 | 23 | **23** | 5.6 → 4.3 |
+| on pad 24 / off pad 48 | 29 | 11 | 6.1 → 4.7 |
+
+- In both pairs the tail keeps its shape and moves left: the right direction. Pair 1 shifts by exactly the predicted
+  amount; pair 2 by about a third of it. The window estimate is crude: it assumes the ROB is the only limit, and
+  SMT off at 55 uops per line may be limited by something else. **Supports head-of-ROB blocking; not conclusive.**
+- **The PEBS weight is not matched within the pairs, and the LBR tails are.** With SMT off, the t1 PEBS mean halves
+  (59 → 32, pair 1) while the LBR tail moves only by about the window change. This again separates the t1 PEBS weight
+  from the latency that blocks retirement.
+- From the SMT-on LBR, the blocking t1's completion is ≈ gap + window: the tail ends near 245 + 55 ≈ 300 cycles at
+  pad 48, below W (332). That fits waiting for an FB whose holder's data is returning (residual hold ≤ W); a t1 that
+  waited for its own data would pile up near W.
+- Next: measure the L1-resident speed at SMT-on pads 8 / 24 (interpolated here), and repeat pair 2 with nop pads (same
+  uops per line, different core speed) to firm up the window estimate.
+
 ## Files
 
 Paths from the repo root (layout: `usage.md`).
@@ -424,7 +456,7 @@ Paths from the repo root (layout: `usage.md`).
   `pebs_shape.png`, `scripts/an_sweep.py` makes `sweep_pad.png` + `data/sweep_pad.csv`).
 - Measurement: `scripts/setup_hbm.sh`, `scripts/build_native.sh`, `scripts/run_roi.sh`, `scripts/pebs.sh`, `scripts/lbr.sh`
   (timed LBR), the run sets `scripts/sweep_pad.sh`, `sweep_pad_nop.sh`, `smt_nop_runs.sh`, `t1_pebs_runs.sh`,
-  `t1_core_runs.sh`; truth: `scripts/make_truth.py` ->
+  `t1_core_runs.sh`, `t1_smtoff_runs.sh`; plots `scripts/plot_t1.py`; truth: `scripts/make_truth.py` ->
   `data/xmax_ground_truth.json`; model vs truth: `test/compare.py` (`--padins nop`, `--only smtoff`, `--nosmt`).
 - uiCA changes for this study: `src/uiCA.py` `-smt` flag, a termination fix for long nop pads, and `retire_gaps`
   (per-round retire gaps, cf. timed LBR) in the `-memJson` output.

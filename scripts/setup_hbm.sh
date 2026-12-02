@@ -62,7 +62,7 @@ check() {
   no()  { printf '  WRONG %s\n' "$1"; bad=1; }
   echo "Xeon Max measurement state:"
   [ "$(cat $CPU/intel_pstate/no_turbo 2>/dev/null)" = 1 ] && ok "turbo off" || no "turbo on (want off)"
-  local fr; fr=$(cat $CPU/cpu[0-9]*/cpufreq/scaling_{min,max}_freq | sort -u | tr '\n' ' ')
+  local fr; fr=$(cat $CPU/cpu[0-9]*/cpufreq/scaling_{min,max}_freq 2>/dev/null | sort -u | tr '\n' ' ')   # an offline CPU reads EBUSY
   [ "$fr" = "$FREQ_KHZ " ] && ok "core frequency pinned at $FREQ_KHZ kHz" || no "core frequency min/max: $fr(want $FREQ_KHZ)"
   local on; on=$(grep -l 0 $CPU/cpu[0-9]*/cpuidle/state*/disable 2>/dev/null | wc -l)
   [ "$on" = 0 ] && ok "all C-states disabled" || no "$on cpuidle states still enabled"
