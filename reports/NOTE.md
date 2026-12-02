@@ -205,11 +205,21 @@ pad 16 -> 9.9 cycles/line, pad 32 -> 13.7; t0: pad 16 -> 16.8). Cycles per line 
     loads, 42 % of t1 overflow, and 33 % of t1 take 10-130 cycles to complete instead of ~5. Answers open question
     (b) with moderate confidence: overflowed t1 behaves like t0 (waits for an FB). PEBS does not identify each
     sample's path, so the waiting 33 % are matched to the 42 % overflowed by size only.
-22. t1 drops (sum < 1) only when the XQ is saturated (8 % at xq.full 92 %, 0 % at 62 % and 0 %).
+    [Revised 2026-12-02, DESIGN.md §6.7: re-measured (t1pebs_p32: 33 % > 5 cycles, 43 % hwpf). The first-dispatch
+    share and the hwpf label disagree for t1 in both directions, and timed LBR shows t1s blocking retirement much
+    longer than their PEBS weight. So the t1 PEBS weight is not the uop's completion; the "waits for an FB" reading
+    stands, but the waits are longer than PEBS shows.]
+22. t1 drops (sum < 1) only when the XQ is saturated (8 % at xq.full 92 %, 0 % at 62 % and 0 %). [Refined 2026-12-02:
+    1.6 % at pad 8 with xq.full still 91 %, 0.1 % at pad 16; so drops are not set by xq.full alone.]
 23. Measured t0 wait: median 218 cycles (no pad), consistent with the 180 derived from the 8x1 FB budget and EMR's 150.
 Caveat: PEBS slowed the runs by 3-5 % (19 % for t1 p32; that run was also perturbed by another job: treat it as
 weak). PEBS settings: `scripts/pebs.sh`; the period of these runs was not recorded, but their sample density matches period
 101 (re-measured 2026-12-02: 163k samples per 6 s ROI at 101, 1.7k at 10007, same latency distribution).
+**Timed LBR** (`scripts/lbr.sh`, 2026-12-02): `perf record -j any,u -e cycles:u -c 200003` in the same ROI; each
+sample carries the last 32 branches with the cycles since the previous one. The hottest backward branch is the loop,
+so its cycle counts are per-iteration retire gaps, without the PEBS question of what "completion" is. The mean
+matches the counters within 2 % except under heavy stalls (t1 pad 0 −19 %, pad 16 −6 %; probably a long gap still
+in progress at the sample is never recorded).
 
 ## 5. FB occupancy model: from hold time to U (Little's law)
 

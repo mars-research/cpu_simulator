@@ -1,0 +1,9 @@
+# started on Wed Dec  2 13:39:26 2026
+
+17614308763,,cycles,6537892421,100.00,,
+17652570300,,ref-cycles,6537843867,100.00,,
+81499372328,,instructions,6537804475,100.00,4.63,insn per cycle
+1454573394,,sw_prefetch_access.t1_t2,6537766875,100.00,,
+910779505,,dtlb_load_misses.stlb_hit,6537729396,100.00,,
+10298,,dtlb_load_misses.walk_completed,6537691636,100.00,,
+512055209,,offcore_requests.data_rd,6537653736,100.00,,

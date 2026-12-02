@@ -1,0 +1,9 @@
+# started on Wed Dec  2 13:26:13 2026
+
+26123114096,,cycles,9696206146,100.00,,
+26179926084,,ref-cycles,9696152875,100.00,,
+85306155264,,instructions,9696114880,100.00,3.27,insn per cycle
+1522220810,,sw_prefetch_access.t1_t2,9696077996,100.00,,
+31690,,l2_rqsts.swpf_hit,9696040744,100.00,,
+188640499,,l1d_pend_miss.fb_full_periods,9696003004,100.00,,
+1522378967,,offcore_requests.data_rd,9695964853,100.00,,

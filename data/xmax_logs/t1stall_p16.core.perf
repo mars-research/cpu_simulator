@@ -1,0 +1,9 @@
+# started on Wed Dec  2 13:34:03 2026
+
+14234617186,,cycles,5283367820,100.00,,
+14265277956,,ref-cycles,5283314198,100.00,,
+33942980450,,instructions,5283276142,100.00,2.38,insn per cycle
+7102779777,,cycle_activity.stalls_total,5283239459,100.00,,
+9856482068,,uops_retired.stalls,5283202430,100.00,,
+35109300,,exe_activity.bound_on_loads,5283164913,100.00,,
+19475004,,resource_stalls.scoreboard,5283126992,100.00,,

@@ -2383,6 +2383,8 @@ def reportExecution(execution, instructions, frontEnd, memSys, perfEvents, round
          [r.lower() for r in state.get('registers', {})]))},
    }
    summary['instructions'] = instructionTimingStats(instructions, instancesForRound[winFirst:last + 1])
+   # cycles between the retirement of consecutive rounds (cf. timed LBR: cycles between retired loop branches)
+   summary['retire_gaps'] = [roundRetired[i] - roundRetired[i - 1] for i in range(max(1, winFirst), last + 1)]
    if memJsonFile is not None:
       with open(memJsonFile, 'w') as f:
          json.dump(summary, f, indent=1)

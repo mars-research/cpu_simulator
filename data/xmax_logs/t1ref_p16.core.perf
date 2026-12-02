@@ -1,0 +1,9 @@
+# started on Wed Dec  2 13:23:27 2026
+
+14228501044,,cycles,5281110420,100.00,,
+14259106836,,ref-cycles,5281037491,100.00,,
+33925084200,,instructions,5280999490,100.00,2.38,insn per cycle
+1412138461,,sw_prefetch_access.t1_t2,5280962817,100.00,,
+69697,,l2_rqsts.swpf_hit,5280925896,100.00,,
+123597433,,l1d_pend_miss.fb_full_periods,5280888067,100.00,,
+1411218267,,offcore_requests.data_rd,5280850293,100.00,,

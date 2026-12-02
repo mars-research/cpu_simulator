@@ -5,7 +5,9 @@
 6/39 scoreable laws). Re-scored today with `scripts/run_base.sh` + `test/score.py`: `t1a` CORE 0.68 / 0.69, PEBS
 0.56 / 0.58, 47 / 49 laws (seeds 1 / 2), and the "current tree" row CORE 2.15: identical to the table. Rounds are
 kept in order; where a later round changed a conclusion, the earlier section says so. Open problems: §6.5 "Still
-wrong after t1a" (supersedes §4, annotated below). Next measurements: §6.6.
+wrong after t1a" (supersedes §4, annotated below), revised by §6.7: the t1 PEBS weight is not the uop's completion;
+timed LBR (retire gaps) is the t1 target, and `t1a` matches it at t1 pads 32–48 but not at 0–16. Next measurements:
+§6.6.
 
 Prefetch-only loop (1 thread, HBM, HW prefetchers off), pads 0..120 (`add` and `nop`), prefetcht0 / prefetcht1,
 SMT on (sibling polling, the default truth) and off. Scorer: 69 "trend laws" with tolerances from run-to-run noise
@@ -300,8 +302,8 @@ the full law set.
 In priority order. Each item names the model question it settles. Counters as in `scripts/` (`pebs.sh`,
 `run_roi.sh`); record PEBS and the counters **in the same run** where possible.
 
-1. **t1 PEBS at pads 0, 8, 16, 24 (and re-run 32), with `l2_rqsts.swpf_miss`, `l2_rqsts.hwpf_miss`,
-   `l2_rqsts.swpf_hit`, offcore requests, fb_full and xq_full alongside.** Settles: what a t1 uop waits for when it
+1. ~~t1 PEBS at pads 0, 8, 16, 24 (and re-run 32)~~ **Done 2026-12-02 (§6.7), pads 0–48.** Was: with `l2_rqsts.swpf_miss`, `l2_rqsts.hwpf_miss`,
+   `l2_rqsts.swpf_hit`, offcore requests, fb_full and xq_full alongside. Settles: what a t1 uop waits for when it
    completes (the ≤ 8-cycle vs direct-share mismatch at pad 0 and its reversal at pad 32), whether the homeless-t1 wait
    stays exponential as the XQ unsaturates, and the t1 pad-24 kink. This is the most useful single measurement now.
 2. **Memory-latency distribution:** PEBS load latency on demand loads to HBM at low load (e.g. one pointer chase, or
@@ -322,6 +324,85 @@ In priority order. Each item names the model question it settles. Counters as in
    So the later batch is unbiased but thin: about 17 samples above p99, so treat its p99 (the SMT-off and nop PEBS
    laws) as uncertain by roughly ±5 %. `scripts/pebs.sh` now defaults to period 101; re-running the SMT-off and nop PEBS points at 101
    would firm up those laws.
+7. **Timed LBR at more points** (§6.7; `scripts/lbr.sh`, minutes per point): t1 pads 8 and 24, t0 at pads 0, 32,
+   64, 96, SMT off, nop pad. Then add retire-gap laws to `test/score.py`. They need no PEBS semantics.
+8. **What a t1 waits for before it retires:** LBR at t1 pads 0–16 with SMT off (full ROB, less FB pressure per line)
+   and in the mixed t0 / t1 loop (item 5). Does the retire tail follow the FB holders' data return (cutoff ≈ W) or
+   the L2 queue?
+
+### 6.7 Round 7 (2026-12-02): t1 PEBS sweep, the core side, and timed LBR
+
+Measured §6.6 item 1 (t1 PEBS at pads 0–48, counters alongside: `scripts/t1_pebs_runs.sh`, truth `pfo_t1_pebs`),
+then followed what it showed. No design change is merged; `t1a` stays best. The main result is a new reference:
+**timed LBR** (cycles between retired loop branches, `scripts/lbr.sh`, logs `lbr_*.gaps`; model: `retire_gaps` in
+uiCA's `-memJson`, added this round). It is a better reference than PEBS for t1, whose PEBS weight turns out
+not to be the latency that holds up retirement.
+
+**Measured, prefetch-only t1, per prefetch** (pads 0, 16, 24, 32, 48 repeat the Nov 23 sweep within 2 %):
+
+| pad | cycles | offcore | xq_full | fb_full | p (hwpf) | swpf | swpf_hit | PEBS ≤ 8 | p50 | p90 | p99 | mean |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | 8.96 | .920 | .93 | .95 | .651 | .269 | .001 | .118 | 88 | 322 | 492 | 130 |
+| 8 | 9.62 | .984 | .91 | .85 | .679 | .305 | 0 | .269 | 39 | 145 | 277 | 59 |
+| 16 | 10.08 | .999 | .70 | .68 | .618 | .381 | 0 | .460 | 16 | 94 | 188 | 35 |
+| 24 | 11.87 | 1.000 | .08 | .59 | .508 | .492 | 0 | .572 | 5 | 77 | 162 | 26 |
+| 32 | 13.83 | 1.000 | 0 | .53 | .432 | .568 | 0 | .666 | 5 | 64 | 142 | 21 |
+| 40 | 15.62 | 1.000 | 0 | .46 | .366 | .634 | 0 | .744 | 5 | 46 | 113 | 16 |
+| 48 | 17.15 | 1.000 | 0 | .40 | .312 | .688 | 0 | .821 | 5 | 31 | 91 | 11 |
+
+- **t1 drops end by pad 8–16, not with xq_full:** 8 % dropped at pad 0, 1.6 % at pad 8 with the XQ still full 91 %
+  of cycles. swpf + hwpf = offcore at every pad: each surviving t1 makes exactly one L2 request.
+- **A t1 never replays to L2** (swpf_hit = 0 at every pad; for t0 it is the late-replay share).
+- **PEBS ≤ 8 is exactly "served at the first dispatch":** every such sample is 5 cycles; the next weight seen is 13.
+  For t0 it equals the direct share (1 − p) at all five PEBS points (|Δ| ≤ .016). **For t1 it does not, either way:**
+  .118 vs .269 swpf at pad 0, .269 vs .305 at pad 8, then above it: .460 vs .381 (16) … .821 vs .688 (48).
+- A waiting t1 is dispatched once (load-port uops per t1 1.006–1.012, `t1disp_*`): no replay traffic.
+
+**The light-load slowdown is not in the t1 PEBS latency.** The t1 loop over L1-resident lines (`t1hot_*`) runs at the
+hot-t0 speed (2.26 / 5.19 / 8.71 / 12.07 cycles at pads 0 / 16 / 32 / 48). Over 1 GiB it is ~5 cycles per line
+slower at pads 16–48 (10.10 / 13.87 / 17.23), with the backend idle 40–50 % of cycles (`t1stall_*`). Yet at pad 48
+the PEBS mean is 11 cycles and 82 % are 5: even with no overlap, the PEBS tail beyond a ~55-cycle ROB window gives
+1.0 cycle per line, not 5.2. Ruled out:
+- **TLB:** 0.57 STLB hits per t1 (no walks) over 1 GiB, but 4 KiB pages over an LLC-resident 4 MiB (0.63 STLB hits)
+  or 16 MiB (0.46 page walks) run at hot speed: 12.11 / 12.35 vs 12.07 (scratch binary `-DSMALL_PAGES`,
+  `BW_SMALLPAGES=1`; the default build is byte-identical; logs `smallpg_*`, `t1tlb_*`, `t0tlb_*`).
+- **Footprint series at pad 48** (`t1fp_*`, BW_HOTLINES): 16 and 64 MiB (every t1 misses L2 and hits the LLC; all
+  direct) run at 12.08–12.09; the slowdown starts at 128 MiB (14.87), when lines come from HBM and FB pressure starts.
+
+**Timed LBR shows the missing stalls.** At pad 48 over HBM the median iteration is 11 cycles (the LLC footprint's
+median too), but 11 % of iterations stall, smoothly distributed with a cutoff at ~260 cycles (≈ W minus the window).
+These carry the whole slowdown. The LLC footprint has almost none (mean 11.99). So some t1s block retirement until
+about their memory data returns, which the t1 PEBS weight does not show. LBR undercounts under heavy stalls: its mean
+vs the counters is −19 % at t1 pad 0, −6 % at pad 16, ≤ 2 % at pads ≥ 32 and for t0 (16.85 / 20.89 vs
+17.09 / 21.2). Use it for shape at low pads.
+
+**Model vs LBR** (`t1a`, retire gaps over 4,000 rounds; "≥ 20" = share of iterations with a gap ≥ 20 cycles, and the
+cycles per iteration in them):
+
+| point | LBR p50 / p90 / p99 / p99.9 | `t1a` p50 / p90 / p99 / p99.9 | LBR ≥ 20 | `t1a` ≥ 20 |
+|---|---|---|---|---|
+| t0 pad 16 | 6 / 52 / 136 / 208 | 3 / 54 / 187 / 279 | .209, 12.6 | .195, 14.2 |
+| t0 pad 48 | 11 / 52 / 131 / 194 | 7 / 57 / 156 / 210 | .207, 12.2 | .219, 14.2 |
+| t1 pad 0 | 1 / 5 / 128 / 227 | 1 / 34 / 75 / 117 | .076, 5.7 | .131, 7.1 |
+| t1 pad 16 | 5 / 7 / 117 / 204 | 3 / 29 / 57 / 140 | .075, 5.0 | .225, 7.1 |
+| t1 pad 32 | 8 / 19 / 129 / 217 | 6 / 25 / 200 / 244 | .099, 6.6 | .123, 8.4 |
+| t1 pad 48 | 11 / 24 / 131 / 205 | 13 / 23 / 159 / 203 | .114, 7.2 | .116, 7.9 |
+
+- At t1 pads 32–48, `t1a` matches LBR. Its homeless-t1 waits, 2–3× longer than PEBS (mean 28 vs 11 at pad 48), are
+  what retirement shows. The variants that fit the t1 PEBS shape fit LBR worse and lose the cycles. A direct t1 that
+  holds its FB 250 cycles instead of until its data reaches L2 (`t2DirectHold=250`) gives PEBS ≤ 8 .81 vs .82 and
+  p99 103 vs 91 at pad 48, but runs at 15.4 vs 17.15 cycles with half the LBR stalls. The global random pick
+  (`t1Global=true t1Pick=random fbidT1Win=4`) has PEBS p90 81 vs 31 and is still short of LBR at pad 16.
+- **Open (new main problem): t1 at pads 0–16.** Measured retirement flows (p90 5–7) with rare stalls up to ~W;
+  `t1a` has frequent short stalls (p90 29–34) and too short a tail. t0's shape is right, but its tail is
+  15–35 % too long.
+- **So for t1, PEBS is not the uop's completion.** PEBS ≤ 8 (served at once) and the label (swpf / hwpf) disagree
+  in both directions, and retirement waits longer than the PEBS weight. A likely reading: PEBS stops at the
+  hand-off of the request to L2, while the uop retires only once it has an FB. The t1 PEBS laws (L15 "on t1 p0")
+  should then be read as "hand-off", not completion; the LBR shape is the better t1 target.
+- Ruled out this round (patch `data/designs/t1_checklag.diff`, on top of `fbid_t1.diff`): **`t1CheckLag`**, i.e. a t1
+  labelled direct / homeless from the FB state δ cycles before its dispatch (δ = 2–12). It moves PEBS ≤ 8 the right
+  way at light load but does not shorten the waits, and at δ ≥ 8 it breaks pad 0 (10.9–12.4 vs 8.96 cycles).
 
 ## Files
 
@@ -336,11 +417,14 @@ Paths from the repo root (layout: `usage.md`).
   - `fbid_t1.diff` (round 6, §6.5; includes `fbid_press.diff`): run `t1a` with `F` plus
     `fbidPress=4 fbidIdle=4 t2OverflowHold=30 xqWaitMax=32 fbidT1Win=16 dropT2Direct=false dropFree=false`
     (replacing `fbidIdle=8 t2OverflowHold=60`).
+  - `t1_checklag.diff` (round 7, §6.7; includes `fbid_t1.diff`): the ruled-out `t1CheckLag` option (default 0).
   - `earlier/`: earlier designs and the agent briefs (README there; written for the old layout under
     `/opt/DRAMHiT/tools/uiCA`).
 - Figures: `reports/` (`scripts/draw_model.py` makes `model_schematic.png`, `scripts/plot_pebs.py` makes
   `pebs_shape.png`, `scripts/an_sweep.py` makes `sweep_pad.png` + `data/sweep_pad.csv`).
-- Measurement: `scripts/setup_hbm.sh`, `scripts/build_native.sh`, `scripts/run_roi.sh`, `scripts/pebs.sh`, the run
-  sets `scripts/sweep_pad.sh`, `sweep_pad_nop.sh`, `smt_nop_runs.sh`; truth: `scripts/make_truth.py` ->
+- Measurement: `scripts/setup_hbm.sh`, `scripts/build_native.sh`, `scripts/run_roi.sh`, `scripts/pebs.sh`, `scripts/lbr.sh`
+  (timed LBR), the run sets `scripts/sweep_pad.sh`, `sweep_pad_nop.sh`, `smt_nop_runs.sh`, `t1_pebs_runs.sh`,
+  `t1_core_runs.sh`; truth: `scripts/make_truth.py` ->
   `data/xmax_ground_truth.json`; model vs truth: `test/compare.py` (`--padins nop`, `--only smtoff`, `--nosmt`).
-- uiCA changes for this study: `src/uiCA.py` `-smt` flag and a termination fix for long nop pads.
+- uiCA changes for this study: `src/uiCA.py` `-smt` flag, a termination fix for long nop pads, and `retire_gaps`
+  (per-round retire gaps, cf. timed LBR) in the `-memJson` output.

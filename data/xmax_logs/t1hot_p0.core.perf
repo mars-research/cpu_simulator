@@ -1,0 +1,9 @@
+# started on Wed Dec  2 13:33:54 2026
+
+1114182721,,cycles,413359295,100.00,,
+1116330336,,ref-cycles,413304608,100.00,,
+3949629924,,instructions,413265279,100.00,3.54,insn per cycle
+3458899136,,uops_issued.any,413224702,100.00,,
+493227436,,sw_prefetch_access.t1_t2,413186659,100.00,,
+494321786,,uops_dispatched.port_2_3_10,413148471,100.00,,
+6703,,offcore_requests.data_rd,413109598,100.00,,

@@ -99,6 +99,20 @@ for pad in (0, 16):
 out['pebs_smton'] = {'t0': {0: lat('pebs_t0_p0'), 16: lat('pebs_t0_p16')}}
 # more PEBS: nop pad 16 (t0) and t1 (pad 32 was perturbed by another job: treat as weak)
 out['pebs_extra'] = {'nop_t0_p16': lat('pebs_nop_t0_p16'), 't1_p0': lat('pebs_t1_p0'), 't1_p32_weak': lat('pebs_t1_p32')}
+# t1 PEBS with counters alongside (2026-12-02, scripts/t1_pebs_runs.sh, period 101; DESIGN.md §6.7). Per prefetch
+# (sw_prefetch_access.t1_t2). le8 = share served at the first dispatch (all such samples are exactly 5 cycles; the
+# next possible weight is 13); offcore = offcore requests per t1 (1 - drop share); swpf + p_hwpf = offcore.
+out['pfo_t1_pebs'] = {}
+for pad in (0, 8, 16, 24, 32, 40, 48):
+    a, b, r = perf(f't1occ_p{pad}'), perf(f't1hint_p{pad}'), perf(f't1ref_p{pad}')
+    n, m, o = b['sw_prefetch_access.t1_t2'], r['sw_prefetch_access.t1_t2'], a['offcore_requests.data_rd']
+    out['pfo_t1_pebs'][pad] = {'logs': [f't1occ_p{pad}', f't1hint_p{pad}', f't1ref_p{pad}', f't1pebs_p{pad}'],
+        'alignmentOffset': OFF['t1'][pad], 'cycles_per_prefetch': b['cycles'] / n,
+        'offcore_per_prefetch': r['offcore_requests.data_rd'] / m,
+        'U': a['offcore_requests_outstanding.data_rd'] / a['cycles'], 'W': a['offcore_requests_outstanding.data_rd'] / o,
+        'fb_full_frac': a['l1d_pend_miss.fb_full'] / a['cycles'], 'xq_full_frac': a['xq.full_cycles'] / a['cycles'],
+        'p_hwpf': b['l2_rqsts.hwpf_miss'] / n, 'swpf': b['l2_rqsts.swpf_miss'] / n, 'swpf_hit': r['l2_rqsts.swpf_hit'] / m,
+        'fb_full_periods': r['l1d_pend_miss.fb_full_periods'] / m, 'pebs': lat(f't1pebs_p{pad}')}
 
 # Core-side facts at pad 0 (t0, add pad) and constants the model takes from documentation; see
 # reports/DESIGN.md section 1. Per line = per offcore_requests.data_rd (one per t0 at these pads).
@@ -144,5 +158,5 @@ facts['_structures'] = {'_source': 'Golden Cove / Sapphire Rapids public figures
     'ROB': 512, 'load_buffer': 192, 'store_buffer': 114, 'IDQ': 144, 'L1_fill_buffers': 16, 'smt_on_divisor': 2}
 out['facts'] = facts
 json.dump(out, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../data/xmax_ground_truth.json'), 'w'), indent=1)
-print(json.dumps({k: {p: round(v['cycles_per_line'], 2) for p, v in d.items()} for k, d in out.items() if k not in ('_doc', 'pfo_sweep', 'pfo_t0_replay', 'pfo_smtoff', 'pebs_smton', 'pfo_sweep_nop', 'pebs_extra', 'facts')}))
+print(json.dumps({k: {p: round(v['cycles_per_line'], 2) for p, v in d.items()} for k, d in out.items() if k not in ('_doc', 'pfo_sweep', 'pfo_t0_replay', 'pfo_smtoff', 'pebs_smton', 'pfo_sweep_nop', 'pebs_extra', 'pfo_t1_pebs', 'facts')}))
 print(json.dumps({h: {p: round(v['cycles_per_line'], 1) for p, v in d.items()} for h, d in out['pfo_sweep'].items()}))

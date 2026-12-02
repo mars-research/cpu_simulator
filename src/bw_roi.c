@@ -425,8 +425,14 @@ void *mem_worker(void *arg) {
     }
 
     // Delayed Allocation
+#if defined(SMALL_PAGES)   // TLB experiment (DESIGN.md §6.7): BW_SMALLPAGES=1 maps 4 KiB pages; not used for the truth
+    t->buffer = mmap(NULL, t->chunk_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS |
+                     (getenv("BW_SMALLPAGES") && atoi(getenv("BW_SMALLPAGES")) ? 0 : MAP_HUGETLB | MAP_HUGE_2MB), -1, 0);
+    if (getenv("BW_SMALLPAGES") && atoi(getenv("BW_SMALLPAGES")) && t->buffer != MAP_FAILED) madvise(t->buffer, t->chunk_size, MADV_NOHUGEPAGE);
+#else
     t->buffer = mmap(NULL, t->chunk_size, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+#endif
     if (t->buffer == MAP_FAILED) {
         perror("mmap failed");
         pthread_exit(NULL);
