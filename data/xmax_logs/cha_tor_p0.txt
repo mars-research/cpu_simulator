@@ -1,0 +1,52 @@
+== t0 0
+cycles 5400637934
+offcore_requests_outstanding.data_rd 164832288076
+offcore_requests.data_rd 477487777
+unc_cha_tor_occupancy.ia_miss_drd 36641738121
+unc_cha_tor_inserts.ia_miss_drd 436930967
+clk 5167331240
+cycles 5400616922
+offcore_requests_outstanding.data_rd 159942963385
+offcore_requests.data_rd 480050058
+unc_cha_tor_occupancy.ia_drd 37929609822
+unc_cha_tor_inserts.ia_drd 500025835
+clk 5165963064
+== t0 0,64
+cycles 10817927885
+offcore_requests_outstanding.data_rd 289831290360
+offcore_requests.data_rd 514457750
+unc_cha_tor_occupancy.ia_miss_drd 42549813653
+unc_cha_tor_inserts.ia_miss_drd 506381761
+clk 5210074716
+cycles 10823102914
+offcore_requests_outstanding.data_rd 274604599865
+offcore_requests.data_rd 514119199
+unc_cha_tor_occupancy.ia_drd 43275096952
+unc_cha_tor_inserts.ia_drd 538940513
+clk 5207499328
+== t1 0
+cycles 5403306463
+offcore_requests_outstanding.data_rd 189554633017
+offcore_requests.data_rd 555132354
+unc_cha_tor_occupancy.ia_miss_drd 41878624568
+unc_cha_tor_inserts.ia_miss_drd 501174708
+clk 5169846988
+cycles 5401914326
+offcore_requests_outstanding.data_rd 187268486743
+offcore_requests.data_rd 555500929
+unc_cha_tor_occupancy.ia_drd 43830121626
+unc_cha_tor_inserts.ia_drd 579004212
+clk 5169827850
+== t1 0,64
+cycles 10819521427
+offcore_requests_outstanding.data_rd 233147006679
+offcore_requests.data_rd 537448288
+unc_cha_tor_occupancy.ia_miss_drd 44420138030
+unc_cha_tor_inserts.ia_miss_drd 527955918
+clk 5201914622
+cycles 10814231437
+offcore_requests_outstanding.data_rd 202094469069
+offcore_requests.data_rd 536381411
+unc_cha_tor_occupancy.ia_drd 45224213990
+unc_cha_tor_inserts.ia_drd 563030374
+clk 5196956512
