@@ -324,8 +324,8 @@ In priority order. Each item names the model question it settles. Counters as in
    So the later batch is unbiased but thin: about 17 samples above p99, so treat its p99 (the SMT-off and nop PEBS
    laws) as uncertain by roughly ±5 %. `scripts/pebs.sh` now defaults to period 101; re-running the SMT-off and nop PEBS points at 101
    would firm up those laws.
-7. **Timed LBR at more points** (§6.7; `scripts/lbr.sh`, minutes per point): t1 pads 8 and 24, t0 at pads 0, 32,
-   64, 96, SMT off, nop pad. Then add retire-gap laws to `test/score.py`. They need no PEBS semantics.
+7. **Timed LBR at more points** (§6.7; `scripts/lbr.sh`, minutes per point): t1 pads 8 and 24, t0 at pads 0, 24, 32
+   and SMT-off t0 pads 16 / 48 done (§6.8–6.9); still t0 at pads 64, 96 and nop pad. Then add retire-gap laws to `test/score.py`. They need no PEBS semantics.
 8. **What a t1 waits for before it retires:** LBR at t1 pads 0–16 with SMT off (full ROB, less FB pressure per line)
    and in the mixed t0 / t1 loop (item 5). Does the retire tail follow the FB holders' data return (cutoff ≈ W) or
    the L2 queue?
@@ -436,6 +436,51 @@ left by the window change, with the memory side unchanged: share(gap_off > g) �
 - Next: measure the L1-resident speed at SMT-on pads 8 / 24 (interpolated here), and repeat pair 2 with nop pads (same
   uops per line, different core speed) to firm up the window estimate.
 
+### 6.9 FB-full episodes vs long retire gaps (2026-12-02)
+
+Figure: `reports/lbr_control.png` (HBM vs a 64 MiB LLC-footprint control, t1 and t0 at pads 16 / 48, SMT on). Runs:
+`scripts/fbper_runs.sh` (counters `fbp_*`: FB-full cycles and episodes = `l1d_pend_miss.fb_full(_periods)`, prefetches,
+`l2_rqsts.swpf_miss`; plus timed LBR where missing, SMT on and off); LLC controls `lbr_{t1,t0}_p{16,48}_llc`.
+
+- **The bulk runs at LLC speed; the HBM slowdown is all in long gaps.** HBM and LLC control have the same median and
+  bulk shape at every point. Gaps ≥ 30 add 4.4 / 5.6 cycles per iteration (t1 pads 16 / 48) and 10.5 / 9.4 (t0),
+  about the whole mean difference; the LLC control has 0.1 % such gaps at pad 48 and 1.4 % (t1) / 4.2 % (t0) at pad 16.
+  t0 has the same tail slope and cutoff (~250 cycles) as t1, with about twice the long-gap share.
+- **One long stall per FB-full episode, not per homeless prefetch.** Homeless share (1 − swpf) is 31–74 % at light
+  load; long gaps are 6–21 %. Episodes per prefetch track the long-gap share (r = gaps ≥ 20 / episodes):
+
+| SMT on | homeless | episodes / pf | mean episode (c) | gaps ≥ 20 | gaps ≥ 30 | r | homeless / episode |
+|---|---|---|---|---|---|---|---|
+| t1 p0 | .73 | .043 | 200 | .076 | .065 | 1.78 | 17 |
+| t1 p8 | .70 | .069 | 119 | .076 | .065 | 1.11 | 10 |
+| t1 p16 | .62 | .087 | 79 | .075 | .061 | .85 | 7.1 |
+| t1 p24 | .51 | .111 | 63 | .088 | .071 | .80 | 4.6 |
+| t1 p32 | .43 | .121 | 60 | .099 | .079 | .82 | 3.6 |
+| t1 p48 | .31 | .124 | 55 | .114 | .088 | .92 | 2.5 |
+| t0 p0 | .83 | .175 | 61 | .177 | .116 | 1.01 | 4.7 |
+| t0 p16 | .74 | .210 | 74 | .209 | .165 | 1.00 | 3.5 |
+| t0 p24 | .68 | .236 | 67 | .215 | .172 | .91 | 2.9 |
+| t0 p32 | .61 | .248 | 63 | .210 | .168 | .85 | 2.5 |
+| t0 p48 | .49 | .261 | 52 | .207 | .166 | .79 | 1.9 |
+
+  At light load (mean episode ≤ ~80 cycles) r = 0.8–1.0 for both t0 and t1: the first homeless prefetch of an episode
+  blocks the ROB head, the 2–7 behind it finish inside that stall. When episodes merge (t1 pads 0–8: FB full 85–95 %,
+  episodes 120–200 cycles) one episode holds several stalls (r 1.1–1.8; SMT off t1 p0: 3.2).
+- **SMT off (ROB 512).** Same pad is confounded again (more homeless, longer episodes). The matched pair on p24 / off
+  p48 has nearly equal episodes (.111 / .117 per pf, 63 / 59 cycles) and fewer long gaps (≥ 20: .088 → .071, ≥ 30:
+  .071 → .056; r .80 → .61): the larger window hides about a fifth of the episodes. Pair on p8 / off p32: episodes
+  .069 / .083, gaps ≥ 20 .076 / .063. t0 with SMT off (p16, p48) is far heavier on the memory side (homeless .82 / .74,
+  FB full .95 / .88) and has r .9–1.1.
+- Limits: `fb_full_periods` cannot be filtered by episode length (cmask thresholds a per-cycle count, not a duration),
+  so "episodes longer than the window" is not measurable directly; r depends on the gap threshold. PEBS with LBR attached
+  (`-j any,u` on the load-latency event) works on this core, but the stack is taken when the sampled uop retires, so it
+  ends before that uop's own stall (no relation between weight and the newest gap), and its gaps differ from plain LBR
+  (median 20 vs 11; one trial, t1 pad 48) -- not a usable way to tie a t1's weight to its stall.
+- Model consequence: the light-load cost is set by how often the FB fills (episodes per prefetch) and whether an
+  episode outlasts the ROB window, not by the homeless count. Homeless prefetches within one episode should finish
+  behind the first; `t1a` at pads 0–16 instead has many short stalls (§6.7). Candidate retire-gap laws for
+  `test/score.py`: gaps ≥ 20 per iteration and r per point.
+
 ## Files
 
 Paths from the repo root (layout: `usage.md`).
@@ -456,7 +501,7 @@ Paths from the repo root (layout: `usage.md`).
   `pebs_shape.png`, `scripts/an_sweep.py` makes `sweep_pad.png` + `data/sweep_pad.csv`).
 - Measurement: `scripts/setup_hbm.sh`, `scripts/build_native.sh`, `scripts/run_roi.sh`, `scripts/pebs.sh`, `scripts/lbr.sh`
   (timed LBR), the run sets `scripts/sweep_pad.sh`, `sweep_pad_nop.sh`, `smt_nop_runs.sh`, `t1_pebs_runs.sh`,
-  `t1_core_runs.sh`, `t1_smtoff_runs.sh`; plots `scripts/plot_t1.py`; truth: `scripts/make_truth.py` ->
+  `t1_core_runs.sh`, `t1_smtoff_runs.sh`, `fbper_runs.sh`; plots `scripts/plot_t1.py` (`t1_*.png`, `lbr_control.png`); truth: `scripts/make_truth.py` ->
   `data/xmax_ground_truth.json`; model vs truth: `test/compare.py` (`--padins nop`, `--only smtoff`, `--nosmt`).
 - uiCA changes for this study: `src/uiCA.py` `-smt` flag, a termination fix for long nop pads, and `retire_gaps`
   (per-round retire gaps, cf. timed LBR) in the `-memJson` output.

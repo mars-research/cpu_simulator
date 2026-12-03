@@ -9,7 +9,7 @@ uiCA (uops.info Code Analyzer) extended with an execution-driven memory model, c
 |---|---|
 | `usage.md`, `environment.md` | how to run / how to set up |
 | `src/` | all source: the simulator (`uiCA.py` entry point, `memsys.py` memory model, `execstate.py` / `tracestate.py` execution-driven input, `instructions.py`, `microArchConfigs.py`, `facile.py`, `convertXML.py`, ...), the native programs (`bw_roi.c`, `steptrace.c`), the XED submodules (`XED-to-XML/`, `mbuild/`) |
-| `scripts/` | helpers: environment (`setup_env.sh`, `requirements.txt`), machine (`setup_hbm.sh`, `prefetch_control_hbm.sh`), native build (`build_native.sh`, `loops.py`), measurement (`run_roi.sh`, `pebs.sh`, `lbr.sh`, `sweep_pad*.sh`, `smt_nop_runs.sh`, `t1_pebs_runs.sh`, `t1_core_runs.sh`, `t1_smtoff_runs.sh`), analysis of raw logs (`an_*.py`, `analyze.py`, `make_truth.py`), simulation helpers (`gen.sh`, `runcore.py`, `run_base.sh`), plots (`plot_pebs.py`, `draw_model.py`, `plot_t1.py`) |
+| `scripts/` | helpers: environment (`setup_env.sh`, `requirements.txt`), machine (`setup_hbm.sh`, `prefetch_control_hbm.sh`), native build (`build_native.sh`, `loops.py`), measurement (`run_roi.sh`, `pebs.sh`, `lbr.sh`, `sweep_pad*.sh`, `smt_nop_runs.sh`, `t1_pebs_runs.sh`, `t1_core_runs.sh`, `t1_smtoff_runs.sh`, `fbper_runs.sh`), analysis of raw logs (`an_*.py`, `analyze.py`, `make_truth.py`), simulation helpers (`gen.sh`, `runcore.py`, `run_base.sh`), plots (`plot_pebs.py`, `draw_model.py`, `plot_t1.py`) |
 | `test/` | `compare.py` (model vs ground truth), `score.py` (69 trend laws), `test_execstate.py`, `test_rename_exec_alias.py`, `exec_kernels/`, `exec_probe.json` |
 | `reports/` | `DESIGN.md` (fill-buffer model design rounds, open problems, next measurements), `DATA.md` (data behind each modelling decision), `NOTE.md` (how counters are measured and combined), `CHANGES.md` (changes vs upstream uiCA), figures (`*.png`) |
 | `data/` | `xmax_logs/` (every raw run), `xmax_ground_truth.json` (truth built from them), `designs/` (memory-model design patches, unmerged), `sweep_pad.csv`, `bw_roi_loops.s` (loops of the early runs' binary) |
@@ -75,4 +75,4 @@ Unit tests: `.venv/bin/python test/test_execstate.py`, `.venv/bin/python test/te
 
 Log tags in `data/xmax_logs` (1 thread on 1 core unless `8x1` = 8 cores): `pfo` = prefetch-only, `hint` /
 `pfohint` = l2_rqsts.hwpf_miss / swpf_miss runs, `dld` = demand-load hit counts, `roi` = with demand load,
-`_p<N>` = pad N, `_hot` = L1-resident, `nop_` = nop pad, `smtoff_` = sibling offline, `pebs_*.lat` / `t1pebs_*.lat` = PEBS samples, `lbr_*.gaps` = timed LBR.
+`_p<N>` = pad N, `_hot` = L1-resident, `nop_` = nop pad, `smtoff_` = sibling offline, `pebs_*.lat` / `t1pebs_*.lat` = PEBS samples, `lbr_*.gaps` = timed LBR, `_llc` = 64 MiB footprint (LLC hits), `fbp_*` = FB-full episodes (`fbper_runs.sh`).

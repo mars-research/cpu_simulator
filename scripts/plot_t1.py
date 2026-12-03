@@ -3,6 +3,7 @@ Usage (repo root): .venv/bin/python scripts/plot_t1.py [--model build/xmax/compa
   -> reports/t1_pebs.png    PEBS latency tails per pad; first-dispatch share vs labelled-direct share
      reports/t1_lbr.png     LBR retire-gap tails per pad; cycles per t1 (hot / miss / PEBS bound); LBR vs PEBS (vs model)
      reports/t1_window.png  SMT on vs off (ROB 256 vs 512 entries): LBR and PEBS tails (if smtoff_* logs exist)
+     reports/lbr_control.png HBM vs LLC-footprint LBR gaps, t1 and t0 at pads 16 / 48 (bulk and tail)
 --model: a test/compare.py output with t1 sweep points (retire_gaps, pft1_lat_list), e.g. design t1a."""
 import argparse, json, os
 import numpy as np
@@ -160,3 +161,32 @@ if all(load(f'smtoff_lbr_t1_p{off}', 'gaps') is not None and load(f'lbr_t1_p{on}
 else:
     wp = False
 print('wrote reports/t1_pebs.png, reports/t1_lbr.png' + (', reports/t1_window.png' if wp else ''))
+
+# ---- figure 4: HBM vs LLC-footprint control, t1 and t0 (SMT on) ---------------------------------------------------
+# Same loop and pad, footprint 1 GiB (HBM) vs 64 MiB (BW_HOTLINES=1048576: LLC hits, no memory wait). Left of each pair:
+# the bulk (share of all iterations per 1-cycle bin, gaps > 60 off the axis); right: the tail (log CCDF). Long gap = retirement stopped >= 30 cycles.
+CP = [(i, p) for i in ('t1', 't0') for p in (16, 48)]
+if all(load(f'lbr_{i}_p{p}', 'gaps') is not None and load(f'lbr_{i}_p{p}_llc', 'gaps') is not None for i, p in CP):
+    fig, axs = plt.subplots(2, 4, figsize=(17, 7.6))
+    def stat(g, base):
+        m = g >= 30
+        return f'mean {g.mean():.1f}, median {np.median(g):.0f}\n  gaps >= 30: {m.mean():.1%} of iter., +{(g[m] - base).sum() / len(g):.1f} c/iter'
+    for r, inst in enumerate(('t1', 't0')):
+        for c, p in enumerate((16, 48)):
+            h, l = load(f'lbr_{inst}_p{p}', 'gaps'), load(f'lbr_{inst}_p{p}_llc', 'gaps')
+            base = np.median(l)
+            ax = axs[r, 2 * c]
+            b = np.arange(0, 61)
+            ax.hist(l, bins=b, weights=np.full(len(l), 1 / len(l)), color=NEUT, alpha=.55, label='64 MiB (LLC hits)')
+            ax.hist(h, bins=b, weights=np.full(len(h), 1 / len(h)), histtype='step', color=S1, lw=2, label='1 GiB (HBM)')
+            style(ax, 'cycles between retired loop branches', 'share of iterations', logy=False)
+            ax.set_title(f'{inst} pad {p}: bulk', loc='left'); ax.legend(fontsize=8.5)
+            ax = axs[r, 2 * c + 1]
+            ccdf(ax, l, 300, color=NEUT, ls='--', label=f'64 MiB (LLC): {stat(l, base)}')
+            ccdf(ax, h, 300, color=S1, label=f'1 GiB (HBM): {stat(h, base)}')
+            ax.axvline(30, color=INK2, lw=0.8, ls=':')
+            style(ax, 'gap g (cycles)', 'share of iterations with gap > g')
+            ax.set_title(f'{inst} pad {p}: tail', loc='left'); ax.legend(fontsize=8, loc='lower left')
+    fig.suptitle('Timed LBR, SMT on, 1 core: the HBM slowdown is in a minority of long retire stalls; the bulk runs at LLC speed',
+                 x=0.01, ha='left', color=INK)
+    fig.tight_layout(); fig.savefig(os.path.join(R, 'reports', 'lbr_control.png'), dpi=130); plt.close(fig)
