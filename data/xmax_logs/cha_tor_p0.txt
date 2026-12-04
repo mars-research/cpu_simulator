@@ -50,3 +50,5 @@ offcore_requests.data_rd 536381411
 unc_cha_tor_occupancy.ia_drd 45224213990
 unc_cha_tor_inserts.ia_drd 563030374
 clk 5196956512
+== t1 0 (1 GB), one pass: offcore_requests.data_rd 552683222 | unc_cha_tor_inserts.ia_drd 594086290 ia_miss_drd 518599794 ia_hit_drd 71418270
+== t1 0,64 (2 x 512 MB), one pass: offcore_requests.data_rd 538276938 | unc_cha_tor_inserts.ia_drd 593186732 ia_miss_drd 548896932 ia_hit_drd 36628926
