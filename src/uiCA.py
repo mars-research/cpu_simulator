@@ -1591,10 +1591,12 @@ def TraceRoundGenerator(instructions, execution, alignmentOffset):
    offsets = execution.offsets
    for rnd, records in enumerate(execution.rounds()):
       instances = []
-      for idx, addrs, nextOff in records:
+      for rec in records:
+         idx, addrs, nextOff = rec[:3]
          instr = instructions[idx]
          instrI = InstrInstance(instr, alignmentOffset + offsets[idx], rnd)
          instrI.memAddrs = addrs
+         instrI.regsBefore = rec[3] if len(rec) > 3 else None   # run_emulator: registers before this instruction
          instrI.fetchNext = alignmentOffset + nextOff
          instrI.taken = (nextOff != offsets[idx] + len(instr.opcode) // 2)
          instances.append(instrI)

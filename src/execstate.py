@@ -194,6 +194,10 @@ class Region:
 
 
 # --- the emulator ------------------------------------------------------------------------------------
+SNAP_REGS = ['rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15',
+             'rflags']
+
+
 def _ucReg(name):
    r = getattr(x86_const, 'UC_X86_REG_' + name.upper(), None)
    if r is None:
@@ -274,6 +278,8 @@ class Execution:
       self.nInstructions = 0
       self.finished = False
       self.pc = CODE_BASE
+      self.snapRegs = False      # run_emulator: record the registers before each instruction (4th record field)
+      self._snapIds = [_ucReg(r) for r in SNAP_REGS]
       uc.hook_add(UC_HOOK_CODE, self._onInstr)
 
    # memory-mapped regions -----------------------------------------------------------------------------
@@ -310,7 +316,10 @@ class Execution:
          if indexReg is not None:
             ea += uc.reg_read(indexReg) * scale
          addrs.append(ea & MASK64)
-      self.pending.append((idx, addrs))
+      if self.snapRegs:
+         self.pending.append((idx, addrs, tuple(uc.reg_read(r) for r in self._snapIds)))
+      else:
+         self.pending.append((idx, addrs))
 
    def _runChunk(self):
       """execute up to CHUNK instructions; -> list of (idx, addrs, nextOffset)"""
@@ -333,10 +342,11 @@ class Execution:
       if not (CODE_BASE <= self.pc < self.end) or not recs:
          self.finished = True
       out = []
-      for j, (idx, addrs) in enumerate(recs):
+      for j, rec in enumerate(recs):
+         idx, addrs = rec[0], rec[1]
          nxt = recs[j + 1][0] if j + 1 < len(recs) else None
          nextOff = self.offsets[nxt] if nxt is not None else (self.pc - CODE_BASE)
-         out.append((idx, addrs, nextOff))
+         out.append((idx, addrs, nextOff) + tuple(rec[2:]))
       return out
 
    def records(self):

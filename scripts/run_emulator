@@ -1,0 +1,4 @@
+#!/bin/bash
+# Interactive cycle-by-cycle view of the simulator: scripts/run_emulator <kernel.s|.o> [--state s.json] [--smt] [--rounds N]
+R=$(dirname "$(readlink -f "$0")")/..
+exec "$R/.venv/bin/python" "$R/src/learn.py" "$@"

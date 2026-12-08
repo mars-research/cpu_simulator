@@ -26,6 +26,22 @@ With the memory model: `-state <state.json>` (initial registers and memory; form
 docstring; example `test/exec_probe.json`), `-memJson <out.json>` (memory-model statistics), `-smt` (sibling
 hyperthread active: ROB / load / store buffers / IDQ halved). Options of upstream uiCA: `src/uiCA.py -h`.
 
+## Step through a kernel interactively (learning view)
+
+    ./run_emulator kernel.s                                   # Intel syntax; default state: cold 1 GiB `buf` at rdi, 200 rounds
+    ./run_emulator build/xmax/pfo_t0_p0.o --state build/xmax/states/pfo_t0_p0.json --smt
+    ./run_emulator kernel.s --rounds 20 --dump 400            # no UI: print the screen after 400 cycles
+
+A gdb-like curses view (`src/learn.py`), one cycle per step: code, architectural registers (as of the oldest
+unretired instruction), memory, IDQ / ROB / RS / LB / SB occupancy and stall flags, scheduler ports (per port: unit,
+uops waiting in the RS and ready ones held back, a dispatch timeline of the last cycles where each character is the
+CODE index of the dispatched instruction, `.` idle, `!` ready but not dispatched, busy / wait %, and what it did last
+cycle), every ROB entry
+with its state (deps, ready, exec, mem, FBwait, done) and why the head waits, fill buffers, PRQ, XQ and the queues in
+front of them, cache occupancy, and an event log. Keys: p = play / pause (1 cycle per second; + / - = 2x faster / slower), space = 1 cycle, n = next retire, i = next round,
+c = continue, g = go N cycles, b = breakpoint on an instruction, x = memory address (`rsp`, `buf+0x40`, `rdi+rax`),
+r = XQ entry list, arrows / PgUp / PgDn = scroll the ROB, h = help, q = quit. Best at 230+ columns.
+
 ## Check the model against the Xeon Max truth
 
     .venv/bin/python test/compare.py                          # core-only + misses, ~10 s; mean abs error

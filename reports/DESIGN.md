@@ -1,7 +1,12 @@
 # Xeon Max L1 fill-buffer model: design rounds, what fits, what controls what (2026-11-25..12-01)
 
 **Status (re-checked 2026-12-02 on the current tree).** Best design: `t1a` (§6.5), patch
-`data/designs/fbid_t1.diff`, **not merged**: `src/memsys.py` still defaults to `prqMode=claim7` (CORE 2.28,
+`data/designs/fbid_t1.diff`, merged 2026-12-07 as preset `XMAX_t1a` (re-scored: CORE 0.68, PEBS 0.56, 47/69 laws).
+**Default since 2026-12-07: `BPRQ`** (`memsys.BPRQ`, preset `XMAX_hbm`): t1a's FB bidding; a 24-entry PRQ for homeless
+misses, freed when the request gets its XQ entry; an XQ of 48 shared by reads and L2 eviction messages (held 120 c each,
+own victim queue), which leaves ~36 for reads; a homeless t1 is dropped when it reaches the L2 with PRQ and XQ full; no
+L2 miss queue. Seeds 1 / 2: CORE 0.61 / 0.65, PEBS 0.75 / 0.56, 50 / 52 laws. Other presets: `XMAX_t1a`, `XMAX_t1p`
+(t1a + PRQ 28 freed at L2 data, XQ 48 without evictions: CORE 0.88, fails xq_full and t1 drops), `XMAX_claim7`. The old default stays as preset `XMAX_claim7` (CORE 2.28,
 6/39 scoreable laws). Re-scored today with `scripts/run_base.sh` + `test/score.py`: `t1a` CORE 0.68 / 0.69, PEBS
 0.56 / 0.58, 47 / 49 laws (seeds 1 / 2), and the "current tree" row CORE 2.15: identical to the table. Rounds are
 kept in order; where a later round changed a conclusion, the earlier section says so. Open problems: §6.5 "Still
