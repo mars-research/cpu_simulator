@@ -87,7 +87,8 @@ class TraceExecution:
       self.regions, self.bases = {}, {}    # no state-file regions: everything starts cold
       self.nInstructions = 0
       self.finished = False
-      self.lastRegs = None
+      self.lastRegs = self._rec(self.skip) if self.skip < self.nRecords else None   # initial registers
+      self.snapRegs = False      # run_emulator: registers before each instruction as a 4th record field
 
    def _rec(self, j):
       return struct.unpack_from('<17Q', self.data, j * REC * 8)
@@ -113,12 +114,12 @@ class TraceExecution:
                ea += r[index] * scale
             addrs.append(ea & MASK64)
          if prev is not None:
-            yield (prev[0], prev[1], off)
-         prev = (idx, addrs)
+            yield (prev[0], prev[1], off) + prev[2:]
+         prev = (idx, addrs, self._snap(r)) if self.snapRegs else (idx, addrs)
          self.lastRegs = r
          self.nInstructions += 1
       if prev is not None:
-         yield (prev[0], prev[1], self.codeLen)    # the program ends: fetch leaves the code (as in execstate)
+         yield (prev[0], prev[1], self.codeLen) + prev[2:]    # the program ends: fetch leaves the code (as in execstate)
       self.finished = True
 
    def rounds(self):
@@ -126,7 +127,7 @@ class TraceExecution:
       for rec in self.records():
          if self.offsets[rec[0]] == self.loopHead and cur:
             if self.maxRounds is not None and nRounds + 1 >= int(self.maxRounds):
-               cur[-1] = (cur[-1][0], cur[-1][1], self.codeLen)   # last round: the program ends after it
+               cur[-1] = (cur[-1][0], cur[-1][1], self.codeLen) + cur[-1][3:]   # last round: the program ends after it
             yield cur
             nRounds += 1
             cur = []
@@ -136,6 +137,13 @@ class TraceExecution:
          cur.append(rec)
       if cur:
          yield cur
+
+   def _snap(self, r):
+      from execstate import SNAP_REGS
+      return tuple(0 if _slot(n) in (None, -1) else r[_slot(n)] for n in SNAP_REGS)
+
+   def readMem(self, addr, size):
+      raise ValueError('a native trace records registers only, not memory')
 
    def reg(self, name):
       s = _slot(name)

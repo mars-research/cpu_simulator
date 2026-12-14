@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>uiCA emulator</title>
+<style>
+  :root {
+    --bg: #111418; --panel: #191d23; --line: #2a3038; --text: #d7dce2; --dim: #7d8794; --accent: #5aa9ff;
+    --ok: #59c07a; --warn: #e5b94e; --bad: #e5675e; --mem: #c48cf0; --exec: #4fc3d0;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; background: var(--bg); z-index: 5; }
+  header .stat { font-family: var(--mono); margin-right: 12px; }
+  header .stat b { color: var(--accent); }
+  button, input, select { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+                          padding: 4px 8px; font: inherit; }
+  button:hover { border-color: var(--accent); cursor: pointer; }
+  button.on { background: var(--accent); color: #000; }
+  #msg { color: var(--warn); font-family: var(--mono); }
+  main { display: grid; grid-template-columns: minmax(400px, 26%) minmax(480px, 1fr) minmax(480px, 34%); gap: 16px; padding: 16px; }
+  main > div { min-width: 0; }               /* let wide content scroll inside its panel instead of spilling over */
+  @media (max-width: 1600px) { main { grid-template-columns: minmax(380px, 34%) 1fr; } main > div:last-child { grid-column: 1 / -1; } }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px;
+            overflow-x: auto; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 0 0 10px; display: flex;
+       flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px; }
+  h2 .note { text-transform: none; letter-spacing: 0; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12px; }
+  th { text-align: left; color: var(--dim); font-weight: normal; position: sticky; top: 0; background: var(--panel); cursor: pointer;
+       border-bottom: 1px solid var(--line); padding: 4px 8px; white-space: nowrap; }
+  td { padding: 3px 8px; border-bottom: 1px solid #1f242b; white-space: nowrap; }
+  tr:hover td { background: #222831; }
+  .scroll { max-height: 60vh; overflow: auto; }
+  .code td.asm { width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .head td { color: var(--warn); }
+  .dimrow td { color: var(--dim); }
+  .bp { color: var(--bad); cursor: pointer; }
+  .s-done { color: var(--ok); } .s-mem { color: var(--mem); } .s-FBwait { color: var(--bad); } .s-exec { color: var(--exec); }
+  .s-ready { color: var(--warn); } .s-deps { color: var(--dim); }
+  .changed { color: var(--warn); }
+  .structs { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .grp { grid-column: 1 / -1; }
+  .card { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; min-width: 0; cursor: pointer; background: #15191e; }
+  /* model lists: requests in a state, not a bounded hardware structure */
+  .card.list { border: 1px dashed #3a4350; background: transparent; }
+  .card.list .name { font-weight: normal; font-style: italic; color: var(--dim); }
+  .card.list .cnt { color: var(--dim); }
+  .card.list .cell { border-radius: 50%; }
+  .tag { font-family: system-ui, sans-serif; font-size: 10px; font-style: normal; padding: 0 5px; border-radius: 8px; margin-left: 6px;
+         border: 1px solid var(--line); color: var(--dim); vertical-align: 1px; }
+  .tag.hw { border-color: #35506e; color: var(--accent); }
+  .kindkey { display: inline-flex; gap: 12px; align-items: center; }
+  .kindkey .sw { display: inline-block; width: 22px; height: 12px; border-radius: 3px; vertical-align: -2px; margin-right: 4px; }
+  .card:hover { border-color: #3a4350; }
+  .card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .card .top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+  .card .name { font-family: var(--mono); font-weight: 600; }
+  .card .cnt { font-family: var(--mono); color: var(--dim); }
+  .card .cnt.full { color: var(--bad); font-weight: 600; }
+  .card .cap { color: var(--dim); font-size: 11px; margin-top: 3px; min-height: 14px; }
+  .cells { display: grid; gap: 2px; grid-template-columns: repeat(auto-fill, 10px); }
+  .cell { width: 10px; height: 10px; border-radius: 2px; background: #232931; }
+  .cell.f { background: #232931; outline: 1px dashed #2f3640; outline-offset: -1px; }
+  .cell:hover { outline: 1px solid #fff; }
+  .c-done { background: var(--ok); } .c-mem { background: var(--mem); } .c-FBwait { background: var(--bad); }
+  .c-exec { background: var(--exec); } .c-ready { background: var(--warn); } .c-deps { background: #56606d; }
+  .c-acc { background: var(--accent); } .c-wb { background: var(--warn); } .c-hom { background: var(--mem); }
+  .c-t1 { background: #4fc3d0; } .c-x { background: #8a94a3; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--dim); margin-top: 4px; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .ports { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+  .port { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; min-width: 0; }
+  .port.busy { border-color: var(--exec); }
+  .port .pn { color: var(--accent); font-weight: 600; }
+  .port .now { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+  .meter { height: 8px; background: #0d1014; border-radius: 3px; overflow: hidden; }
+  .meter > div { height: 100%; background: var(--accent); }
+  tr.hl td { background: #2b3647 !important; }
+  .srow { display: grid; grid-template-columns: 78px 1fr 92px; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 4px;
+          cursor: pointer; border: 1px solid transparent; }
+  .srow:hover { border-color: var(--line); }
+  .srow.sel { border-color: var(--accent); background: #1d2530; }
+  .srow .name { font-family: var(--mono); font-weight: 600; }
+  .srow .cnt { font-family: var(--mono); text-align: right; }
+  .bar { height: 10px; background: #0d1014; border-radius: 3px; overflow: hidden; position: relative; }
+  .bar > div { height: 100%; background: var(--accent); }
+  .bar.full > div { background: var(--bad); }
+  .bar.unb > div { background: var(--dim); }
+  .desc { color: var(--dim); font-size: 12px; margin-bottom: 10px; }
+  .grp { color: var(--dim); font-size: 11px; margin: 14px 0 2px; text-transform: uppercase; letter-spacing: .05em;
+         display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+  .grp .legend { margin: 0; text-transform: none; letter-spacing: 0; }
+  .regs { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 2px 16px; }
+  .note { color: var(--dim); font-size: 11px; }
+  .headline { font-family: var(--mono); padding: 8px 10px; border-radius: 4px; background: #1d2530; margin-bottom: 8px;
+               overflow-wrap: anywhere; }
+  .headline.bad { color: var(--bad); } .headline.ok { color: var(--ok); }
+  #filter { width: 180px; }
+  #stalls { margin-bottom: 4px; overflow-wrap: anywhere; }
+  .scroll { max-height: 70vh; }
+  .log { height: 32vh; overflow: auto; border-top: 1px solid var(--line); padding-top: 4px; }
+  .log div { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 0 1px 9ch; text-indent: -9ch; }
+  .log .retire { color: var(--ok); } .log .miss { color: var(--mem); } .log .err { color: var(--bad); }
+  details summary { cursor: pointer; color: var(--dim); }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; margin-top: 8px; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="stat">cycle <b id="clock">0</b></span>
+  <span class="stat">retired <b id="retired">0</b></span>
+  <span class="stat">IPC <b id="ipc">0</b></span>
+  <span class="stat">round <b id="round">0</b></span>
+  <span class="stat" id="arch"></span>
+  <button id="bStep" title="1 cycle (space)">step</button>
+  <input id="nSteps" type="number" value="10" min="1" style="width:70px">
+  <button id="bStepN" title="N cycles">step N</button>
+  <button id="bRetire" title="until the next retire (n)">next retire</button>
+  <button id="bRound" title="until the next iteration (i)">next round</button>
+  <button id="bPlay" title="play / pause (p)">play</button>
+  <select id="speed" title="play speed">
+    <option value="1000">1 cycle/s</option><option value="500">2/s</option><option value="250">4/s</option>
+    <option value="100">10/s</option><option value="40">25/s</option><option value="0">max</option>
+  </select>
+  <button id="bBack" title="1 cycle back (b)">◀ back</button>
+  <button id="bBackN" title="N cycles back">◀ back N</button>
+  <input id="goto" type="number" placeholder="cycle" style="width:90px" min="0"><button id="bGoto" title="any cycle, forward or back">go to</button>
+  <button id="bEnd" title="run to the end or a breakpoint">continue</button>
+  <span id="msg"></span>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Code <span class="note">click # = breakpoint (stops when it retires)</span></h2>
+      <table class="code" id="code"></table>
+    </section>
+    <section>
+      <h2>Registers <span class="note" id="regsWhere"></span></h2>
+      <div class="regs mono" id="regs"></div>
+    </section>
+    <section>
+      <h2>Memory
+        <span><input id="memExpr" value="rsp" style="width:150px"> <button id="bMem">show</button></span></h2>
+      <div class="note" id="memNote">contents from the functional emulator (can run a few instructions ahead of retirement)</div>
+      <table id="mem"></table>
+    </section>
+    <section>
+      <h2>Events <span class="note">
+        <label><input type="checkbox" id="evRetire" checked> retires</label>
+        <label><input type="checkbox" id="evMiss" checked> misses</label>
+        <label><input type="checkbox" id="evOther" checked> other</label>
+        <label><input type="checkbox" id="evFollow" checked> follow newest</label></span></h2>
+      <div class="log mono" id="log"></div>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2>Buffers <span class="note">hover = what it holds; click = inspect</span></h2>
+      <div class="note kindkey" style="margin-bottom:8px">
+        <span><i class="sw" style="border:1px solid var(--line);background:#15191e"></i><b>hw</b> hardware structure, fixed size</span>
+        <span><i class="sw" style="border:1px dashed #3a4350"></i><b>list</b> model bookkeeping: requests in one state, no size of its own (hover for where they live in hardware)</span>
+      </div>
+      <div class="headline" id="headline"></div>
+      <div class="note" id="stalls"></div>
+      <div class="structs" id="structs"></div>
+    </section>
+    <section>
+      <details><summary>Memory-model parameters</summary><div class="kv" id="model"></div></details>
+    </section>
+  </div>
+  <div>
+    <section>
+      <h2><span id="inspName">ROB</span>
+        <span><input id="filter" placeholder="filter rows"> <span class="note" id="inspCount"></span></span></h2>
+      <div class="desc" id="inspDesc"></div>
+      <div class="scroll" id="inspBox"><table id="insp"></table></div>
+    </section>
+  </div>
+</main>
+<script>
+const GROUPS = [   // [title, structures, legend shown once for the group]
+  ['Core', ['IDQ', 'ROB', 'RS', 'LB', 'SB'], 'core'],
+  ['L1 misses', ['LFB', 'Homeless', 'PRQ', 'Stalled', 'ToL2'], 'LFB'],
+  ['L2 -> mesh', ['L2Q', 'XQwait', 'WBwait', 'XQ', 'Inflight'], 'XQ'],
+  ['Ports', ['Ports'], null],
+  ['Caches', ['L1', 'L2', 'LLC'], null],
+];
+let S = null, sel = 'ROB', sortCol = null, sortDir = 1, playing = false, timer = null, busy = false;
+const $ = id => document.getElementById(id);
+const esc = x => String(x ?? '').replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
+
+async function api(path) {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await fetch(path + (path.includes('?') ? '&' : '?') + 'inspect=' + encodeURIComponent(sel));
+    const j = await r.json();
+    if (j.error) { $('msg').textContent = j.error; stop(); return; }
+    S = j; render();
+  } catch (e) { $('msg').textContent = 'server not reachable: ' + e; stop(); }
+  finally { busy = false; }
+}
+
+function render() {
+  $('clock').textContent = S.clock; $('retired').textContent = S.retired;
+  $('ipc').textContent = S.ipc.toFixed(2); $('round').textContent = S.round;
+  $('arch').textContent = S.arch + (S.smt ? ' (SMT: half ROB/LB/SB/IDQ)' : '') + (S.trace ? '  [trace replay]' : '') + (S.done ? '  FINISHED' : '');
+  $('msg').textContent = S.msg || '';
+  if (S.trace) $('memNote').textContent = 'replaying a native trace: it records registers only, so there are no memory contents';
+  if (S.done || (S.msg || '').startsWith('breakpoint')) stop();
+  // code
+  $('code').innerHTML = '<tr><th>#</th><th>instruction</th><th>in ROB</th><th>uops</th></tr>' + S.code.map(c =>
+    `<tr class="${c.head ? 'head' : ''}${c.fusedWithPrev ? ' dimrow' : ''}"><td class="bp" data-i="${c.idx}">${c.bp ? '●' : ''}${c.head ? '▶' : ''}${c.idx}</td>` +
+    `<td class="asm">${esc(c.asm)}</td><td>${c.fusedWithPrev ? 'fused' : c.inROB}</td><td>${c.uops}</td></tr>`).join('');
+  document.querySelectorAll('#code .bp').forEach(td => td.onclick = () => api('/api/break?idx=' + td.dataset.i));
+  // registers
+  $('regsWhere').textContent = S.regsWhere;
+  $('regs').innerHTML = S.regs.map(r => `<div class="${r.changed ? 'changed' : ''}">${r.name.padStart(6)} ${r.value}</div>`).join('');
+  // headline
+  const h = $('headline');
+  h.textContent = S.head || 'ROB empty';
+  h.className = 'headline ' + (S.head && /waits: (mem|FBwait)/.test(S.head) ? 'bad' : 'ok');
+  $('stalls').textContent = (S.stalls.length ? 'stalls this cycle: ' + S.stalls.join(' ') + '   ' : '') +
+    (S.retiredNow.length ? 'retired: ' + S.retiredNow.map(a => a.split(' ')[0]).join(', ') : '');
+  // structures
+  renderStructs();
+  // inspector
+  renderInspector();
+  renderLog();
+  // model parameters
+  $('model').innerHTML = Object.entries(S.model).map(([k, v]) => `<span>${esc(k)}</span><span>${esc(v)}</span>`).join('');
+}
+
+// model lists (memsys.py bookkeeping) -> where the requests would be held in hardware
+const LISTS = new Map([
+  ['Homeless', 'the waiting uop\'s load-buffer entry (with its FB tag); the PRQ until the L2 takes it, then its XQ entry / the data in L2'],
+  ['Stalled', 'load-buffer entries of uops blocked until an FB or a PRQ entry frees (then replayed)'],
+  ['ToL2', 'the L1 -> L2 request path (a fixed 11-cycle pipeline, not a queue)'],
+  ['XQwait', 'the L2\'s request queue in front of the XQ'],
+  ['WBwait', 'the L2\'s victim (eviction) queue in front of the XQ'],
+  ['Inflight', 'nowhere on its own: every line on its way to L1 (FB fills + homeless requests)'],
+]);
+const LEG = {
+  core: [['c-deps', 'waiting for inputs'], ['c-ready', 'ready, no port'], ['c-exec', 'executing'], ['c-mem', 'waiting on memory'],
+         ['c-FBwait', 'waiting for an FB'], ['c-done', 'executed (can retire)']],
+  LFB: [['c-acc', 'direct miss'], ['c-hom', 'homeless fill'], ['c-t1', 't1 / t2'], ['f', 'free']],
+  XQ: [['c-mem', 'read'], ['c-wb', 'L2 eviction'], ['f', 'free']],
+};
+const LEGFOR = {ROB: 'core', RS: 'core', LB: 'core', SB: 'core', LFB: 'LFB', XQ: 'XQ'};
+function cellClass(name, r) {
+  if (['ROB', 'RS'].includes(name)) return 'c-' + r.state;
+  if (['LB', 'SB'].includes(name)) return r.retired ? 'c-x' : 'c-' + r.uop;
+  if (name === 'LFB') return r.kind === 'free' ? 'f' : (r.kind === 'pft1' || r.kind === 'pft2') ? 'c-t1' : r.path === 'overflow' ? 'c-hom' : 'c-acc';
+  if (name === 'XQ') return r.kind === 'wb' ? 'c-wb' : 'c-mem';
+  if (name === 'IDQ') return 'c-acc';
+  return 'c-hom';
+}
+function cellTip(name, r) {
+  if (name === 'LFB') return r.kind === 'free' ? `FB ${r.fb}: free` + (r.tagged ? `, ${r.tagged} homeless tagged` : '') :
+    `FB ${r.fb}: ${r.kind} ${r.addr} (${r.path}, ${r.level}), age ${r.age}, data ${r.l1Data || '-'}` + (r.tagged ? `, ${r.tagged} tagged` : '') + `\n${r.by}`;
+  if (r.seq !== undefined && r.asm) return `#${r.seq} r${r.round}  ${r.asm}\n${r.state || r.uop || ''} ${r.why || ''} ${r.addr || ''}`;
+  return [r.kind, r.addr, r.level, r.by, r.freeAt ? 'frees ' + r.freeAt : ''].filter(Boolean).join('  ');
+}
+function renderStructs() {
+  let html = '';
+  for (const [g, names, legKey] of GROUPS) {
+    const present = names.filter(n => S.structs[n]);
+    if (!present.length) continue;
+    const gl = legKey ? '<span class="legend">' + LEG[legKey].map(([c, t]) => `<span><i class="cell ${c}" style="display:inline-block"></i>${t}</span>`).join('') + '</span>' : '';
+    html += `<div class="grp"><span>${g}</span>${gl}</div>`;
+    for (const n of present) {
+      const s = S.structs[n];
+      const sel_ = n === sel ? ' sel' : '';
+      const isList = LISTS.has(n);
+      const full = s.cap != null && s.n >= s.cap;
+      const cnt = `<span class="cnt${full ? ' full' : ''}">${s.n}${s.cap != null ? ' / ' + s.cap : ''}</span>`;
+      let body = '';
+      if (n === 'Ports') {
+        body = '<div class="ports">' + s.rows.map(p => `<div class="port${p.now ? ' busy' : ''}" title="history: ${esc(p.hist)}">` +
+          `<span class="pn">p${p.port}</span> ${esc(p.unit)} <span style="float:right">${p['busy%']}%</span>` +
+          `<span class="now">${esc(p.now || (p.readyWaiting ? p.readyWaiting + ' ready, waiting' : 'idle'))}</span></div>`).join('') + '</div>';
+      } else if (['L1', 'L2', 'LLC'].includes(n)) {
+        body = `<div class="meter"><div style="width:${Math.min(100, 100 * s.n / s.cap)}%"></div></div>`;
+      } else {
+        const slots = isList ? s.n : (s.cap != null ? s.cap : Math.max(16, Math.min(128, Math.ceil(s.n / 16) * 16)));
+        const shown = Math.min(slots, 512);   // lists: only the entries present, no empty slots
+        let cells = '';
+        for (let k = 0; k < shown; k++) {
+          const r = s.rows[k];
+          if (r) cells += `<div class="cell ${cellClass(n, r)}" data-n="${n}" data-k="${k}" title="${esc(cellTip(n, r))}"></div>`;
+          else cells += '<div class="cell f"></div>';
+        }
+        body = s.n || !isList ? `<div class="cells">${cells}</div>` : '<div class="cap">empty</div>';
+        if (s.n > shown) body += `<div class="cap">+${s.n - shown} more</div>`;
+      }
+      const wide = ['ROB', 'Ports'].includes(n) || (s.cap || 0) > 100;
+      const where = isList ? `\nModel list, not a hardware structure. In hardware: ${LISTS.get(n)}` : '';
+      const tag = isList ? '<span class="tag">list</span>' : (s.cap != null && !['L1', 'L2', 'LLC'].includes(n) ? '<span class="tag hw">hw</span>' : '');
+      html += `<div class="card${sel_}${isList ? ' list' : ''}" data-n="${n}" title="${esc(s.desc + where)}"${wide ? ' style="grid-column: 1 / -1"' : ''}>` +
+              `<div class="top"><span class="name">${n}${tag}</span>${cnt}</div>${body}</div>`;
+    }
+  }
+  $('structs').innerHTML = html;
+  document.querySelectorAll('.card').forEach(d => d.onclick = ev => {
+    const cell = ev.target.closest('.cell[data-k]');
+    sel = d.dataset.n; sortCol = null; hlRow = cell ? +cell.dataset.k : null;
+    if (['L1', 'L2', 'LLC'].includes(sel)) api('/api/state'); else { renderStructs(); renderInspector(); }
+  });
+}
+let hlRow = null;
+
+function renderInspector() {
+  const s = S.structs[sel];
+  if (!s) { sel = 'ROB'; return renderInspector(); }
+  $('inspName').textContent = sel;
+  $('inspDesc').textContent = (LISTS.has(sel) ? '[model list] ' : '') + s.desc + (LISTS.has(sel) ? '. In hardware: ' + LISTS.get(sel) : '');
+  const f = $('filter').value.toLowerCase();
+  let rows = s.rows;
+  if (f) rows = rows.filter(r => Object.values(r).some(v => String(v).toLowerCase().includes(f)));
+  const hlObj = hlRow != null ? s.rows[hlRow] : null;
+  if (sortCol) rows = rows.slice().sort((a, b) => {
+    const x = a[sortCol], y = b[sortCol];
+    const nx = parseFloat(x), ny = parseFloat(y);
+    return sortDir * ((!isNaN(nx) && !isNaN(ny)) ? nx - ny : String(x).localeCompare(String(y)));
+  });
+  $('inspCount').textContent = `${rows.length} of ${s.n} entries` + (s.cap != null ? ` (capacity ${s.cap})` : ' (no fixed capacity)');
+  const cols = s.cols;
+  const stateCol = cols.includes('state') ? 'state' : null;
+  $('insp').innerHTML = '<tr>' + cols.map(c => `<th data-c="${c}">${esc(c)}${sortCol === c ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('') + '</tr>' +
+    (rows.length ? rows.map(r => `<tr class="${stateCol ? 's-' + r.state : ''}${r === hlObj ? ' hl' : ''}">` + cols.map(c => `<td>${esc(r[c])}</td>`).join('') + '</tr>').join('')
+                 : '<tr><td class="note">(empty)</td></tr>');
+  const hl = document.querySelector('#insp tr.hl');
+  if (hl) hl.scrollIntoView({block: 'center'});
+  document.querySelectorAll('#insp th').forEach(th => th.onclick = () => {
+    if (sortCol === th.dataset.c) sortDir = -sortDir; else { sortCol = th.dataset.c; sortDir = 1; }
+    renderInspector();
+  });
+}
+
+function renderLog() {
+  const box = $('log');
+  const keep = !$('evFollow').checked, top = box.scrollTop;
+  const want = c => (c === 'retire' ? $('evRetire') : c === 'miss' ? $('evMiss') : $('evOther')).checked;
+  box.innerHTML = S.log.slice().reverse().map(e => {
+    const c = e.text.startsWith('retire') ? 'retire' : e.text.startsWith('miss') ? 'miss' : /ERROR/.test(e.text) ? 'err' : 'other';
+    return want(c === 'err' ? 'other' : c) ? `<div class="${c}">${String(e.clock).padStart(7)}  ${esc(e.text)}</div>` : '';
+  }).join('');
+  box.scrollTop = keep ? top : 0;
+}
+['evRetire', 'evMiss', 'evOther'].forEach(id => $(id).onchange = renderLog);
+$('log').addEventListener('scroll', () => { if ($('log').scrollTop > 4) $('evFollow').checked = false; });
+
+async function showMem() {
+  const r = await fetch('/api/mem?n=256&expr=' + encodeURIComponent($('memExpr').value));
+  const j = await r.json();
+  if (j.error) { $('mem').innerHTML = `<tr><td>${esc(j.error)}</td></tr>`; return; }
+  $('mem').innerHTML = j.lines.map(l => `<tr><td title="${esc(l.sym)}">${l.addr}</td><td>${l.bytes ?? '(unmapped)'}</td><td>${l.where}</td></tr>`).join('');
+}
+
+function tick() {
+  if (!playing) return;
+  api('/api/step?n=1').then(() => { if (playing) { timer = setTimeout(tick, +$('speed').value); } });
+}
+function stop() { playing = false; clearTimeout(timer); $('bPlay').classList.remove('on'); $('bPlay').textContent = 'play'; }
+function play() { if (S && S.done) return; playing = true; $('bPlay').classList.add('on'); $('bPlay').textContent = 'pause'; tick(); }
+
+$('bStep').onclick = () => { stop(); api('/api/step?n=1').then(showMem); };
+$('bStepN').onclick = () => { stop(); api('/api/step?n=' + (+$('nSteps').value || 1)).then(showMem); };
+$('bRetire').onclick = () => { stop(); api('/api/until?what=retire').then(showMem); };
+$('bRound').onclick = () => { stop(); api('/api/until?what=round').then(showMem); };
+$('bEnd').onclick = () => { stop(); $('msg').textContent = 'running ...'; api('/api/until?what=end').then(showMem); };
+const goto = c => { stop(); if (c > 0 && c < S.clock) $('msg').textContent = 'rewinding (re-simulating to cycle ' + c + ') ...';
+                   return api('/api/until?what=goto&n=' + Math.max(0, c)).then(showMem); };
+$('bGoto').onclick = () => { if ($('goto').value !== '') goto(+$('goto').value); };
+$('goto').onkeydown = e => { if (e.key === 'Enter') $('bGoto').click(); };
+$('bBack').onclick = () => goto(S.clock - 1);
+$('bBackN').onclick = () => goto(S.clock - (+$('nSteps').value || 1));
+$('bPlay').onclick = () => playing ? stop() : play();
+$('bMem').onclick = showMem;
+$('memExpr').onkeydown = e => { if (e.key === 'Enter') showMem(); };
+$('filter').oninput = renderInspector;
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === ' ') { e.preventDefault(); $('bStep').click(); }
+  else if (e.key === 'n') $('bRetire').click();
+  else if (e.key === 'i') $('bRound').click();
+  else if (e.key === 'p') $('bPlay').click();
+  else if (e.key === 'c') $('bEnd').click();
+  else if (e.key === 'b') $('bBack').click();
+});
+api('/api/state').then(showMem);
+</script>
+</body>
+</html>

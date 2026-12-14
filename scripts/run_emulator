@@ -1,4 +1,5 @@
 #!/bin/bash
-# Interactive cycle-by-cycle view of the simulator: scripts/run_emulator <kernel.s|.o> [--state s.json] [--smt] [--rounds N]
+# Cycle-by-cycle view of the simulator, in the browser: scripts/run_emulator <kernel.s|.o> [--state s.json] [--smt]
+# [--rounds N] [--port 8765] [--open]  -> http://127.0.0.1:8765/   (--tui: terminal view instead; --dump N: print and exit)
 R=$(dirname "$(readlink -f "$0")")/..
 exec "$R/.venv/bin/python" "$R/src/learn.py" "$@"

@@ -10,7 +10,7 @@ the end), g = go N cycles, b = breakpoint on an instruction (stops when an insta
 address to show (e.g. buf+0x40, rsp, rdi+64), Tab = pick a column (marked *), up/down (j/k), PgUp/PgDn,
 Home = scroll it (^n / vn = lines hidden above / below), f = fill buffers compact (2 per line) / full, r = ROB/requests panel toggle,
 p = play / pause (one cycle per second; + / - = faster / slower), h = help, q = quit.  Non-interactive: --dump N prints the screen after N cycles."""
-import argparse, copy, curses, importlib, json, os, re, subprocess, sys, tempfile
+import argparse, copy, curses, importlib, json, os, re, subprocess, sys, tempfile, threading
 from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -62,7 +62,8 @@ class Sim:
          for k in ('RBWidth', 'LBWidth', 'SBWidth', 'IDQWidth'):
             setattr(cfg, k, getattr(cfg, k) // 2)
       self.cfg = cfg
-      disas = xed.disasFile(objFile, chip=cfg.XEDName, raw=False, useIACAMarkers=False)
+      raw = objFile.endswith('.bin')          # raw code bytes (e.g. a traced function, uiCA -raw)
+      disas = xed.disasFile(objFile, chip=cfg.XEDName, raw=raw, useIACAMarkers=False)
       self.instructions = getInstructions(disas, cfg, importlib.import_module('instrData.' + cfg.name + '_data'),
                                           0, False, False)
       if not self.instructions:
@@ -70,8 +71,12 @@ class Sim:
       adjustLatenciesAndAddMergeUops(self.instructions, cfg)
       computeUopProperties(self.instructions)
 
-      execstate.Execution.CHUNK = 64          # keep the functional emulator close to the fetch point
-      self.execution = execstate.Execution(state, self.instructions, stateDir)
+      if 'trace' in state:                    # native trace (steptrace): replay it instead of emulating
+         import tracestate
+         self.execution = tracestate.TraceExecution(state, self.instructions, stateDir)
+      else:
+         execstate.Execution.CHUNK = 64       # keep the functional emulator close to the fetch point
+         self.execution = execstate.Execution(state, self.instructions, stateDir)
       self.execution.snapRegs = True
       regions = {n: {'size': r.size, 'warm': r.warm} for n, r in self.execution.regions.items()}
       self.mem = memsys.MemSystem(state.get('config', 'XMAX_hbm'), regions, self.execution.bases)
@@ -94,7 +99,7 @@ class Sim:
       self.nRetiredUops = 0
       self.lastRetiredRegs = None    # registers after the youngest retired instruction (if known)
       self.retiredThisCycle = []     # instruction instances
-      self.log = deque(maxlen=200)   # (clock, text)
+      self.log = deque(maxlen=2000)  # (clock, text)
       self.seqOf = {}                # id(instrI) -> program-order number
       self.nSeen = 0
       self.roundStart = {}           # round -> first cycle one of its instructions retired
@@ -634,7 +639,7 @@ def tui(stdscr, view):
 
 
 def assemble(path):
-   if path.endswith('.o'):
+   if path.endswith(('.o', '.bin')):
       return path
    out = tempfile.NamedTemporaryFile(suffix='.o', delete=False).name
    src = open(path).read()
@@ -649,13 +654,18 @@ def assemble(path):
 
 def main():
    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-   p.add_argument('kernel', help='assembly (.s, Intel syntax unless it says otherwise) or object file (.o)')
+   p.add_argument('kernel', help='assembly (.s, Intel syntax unless it says otherwise), object file (.o), or raw '
+                  'code bytes (.bin, e.g. a traced function; use with a --state that has a "trace" entry)')
    p.add_argument('--state', help='initial registers and memory (format: src/execstate.py). Default: a cold 1 GiB '
                   '"buf" at rdi, rsi = 2^24 - 1, 200 rounds')
    p.add_argument('--arch', default='EMR')
    p.add_argument('--smt', action='store_true', help='sibling hyperthread active (ROB, LB, SB, IDQ halved)')
    p.add_argument('--rounds', type=int, help='stop after this many loop iterations')
    p.add_argument('--dump', type=int, metavar='N', help='print the screen after N cycles and exit (no UI)')
+   p.add_argument('--tui', action='store_true', help='terminal (curses) view instead of the web view')
+   p.add_argument('--web', action='store_true', help='web view (the default; kept for old commands)')
+   p.add_argument('--port', type=int, default=8765, help='web view: port (default 8765)')
+   p.add_argument('--open', action='store_true', help='web view: also open it in the default browser')
    a = p.parse_args()
    state, sdir = DEFAULT_STATE, '.'
    if a.state:
@@ -663,7 +673,15 @@ def main():
    state = copy.deepcopy(state)
    if a.rounds:
       state.setdefault('run', {})['maxRounds'] = a.rounds
-   sim = Sim(assemble(a.kernel), state, a.arch, a.smt, sdir)
+   obj = assemble(a.kernel)
+   sim = Sim(obj, copy.deepcopy(state), a.arch, a.smt, sdir)
+   if not a.tui and a.dump is None:
+      import webui
+      if a.open:
+         import webbrowser
+         threading.Timer(1.0, webbrowser.open, ['http://127.0.0.1:{}/'.format(a.port)]).start()
+      webui.serve(sim, a.port, factory=lambda: Sim(obj, copy.deepcopy(state), a.arch, a.smt, sdir))
+      return
    view = View(sim)
    if a.dump is not None:
       view.runUntil(lambda: sim.clock >= a.dump, limit=a.dump + 1)

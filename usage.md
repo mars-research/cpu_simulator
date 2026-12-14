@@ -28,9 +28,17 @@ hyperthread active: ROB / load / store buffers / IDQ halved). Options of upstrea
 
 ## Step through a kernel interactively (learning view)
 
-    ./run_emulator kernel.s                                   # Intel syntax; default state: cold 1 GiB `buf` at rdi, 200 rounds
-    ./run_emulator build/xmax/pfo_t0_p0.o --state build/xmax/states/pfo_t0_p0.json --smt
+    ./run_emulator kernel.s                                   # web view at http://127.0.0.1:8765/ (Intel syntax; default state: cold 1 GiB `buf` at rdi, 200 rounds)
+    ./run_emulator build/xmax/pfo_t0_p0.o --state build/xmax/states/pfo_t0_p0.json --smt --open   # --open: also open the browser
+    ./run_emulator kernel.s --port 9000                       # another port (e.g. two kernels side by side)
+    ./run_emulator kernel.s --tui                             # terminal (curses) view instead
     ./run_emulator kernel.s --rounds 20 --dump 400            # no UI: print the screen after 400 cycles
+
+Web interface: every structure (IDQ, ROB, RS, LB, SB, ports, LFB, homeless queues, PRQ, stalled misses, L1->L2 path,
+XQ and the queues in front of it, in-flight lines, L1 / L2 / LLC contents) has an occupancy bar; click one to list
+every entry with all its fields (sortable columns, filter box). Also: code with breakpoints (click the number),
+registers, memory at any expression, event log, the memory-model parameters; step / step N / next retire / next round
+/ go to any cycle, also backward (◀ back, ◀ back N; rewinding re-simulates from cycle 0, about 20k cycles/s) / continue / play at 1-25 cycles per second or as fast as possible (keys: space, n, i, p, c, b = back).
 
 A gdb-like curses view (`src/learn.py`), one cycle per step: code, architectural registers (as of the oldest
 unretired instruction), memory, IDQ / ROB / RS / LB / SB occupancy and stall flags, scheduler ports (per port: unit,
