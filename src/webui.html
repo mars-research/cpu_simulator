@@ -248,21 +248,23 @@ const LISTS = new Map([
 const LEG = {
   core: [['c-deps', 'waiting for inputs'], ['c-ready', 'ready, no port'], ['c-exec', 'executing'], ['c-mem', 'waiting on memory'],
          ['c-FBwait', 'waiting for an FB'], ['c-done', 'executed (can retire)']],
-  LFB: [['c-acc', 'direct miss'], ['c-hom', 'homeless fill'], ['c-t1', 't1 / t2'], ['f', 'free']],
+  LFB: [['c-acc', 'direct (got an FB at its miss)'], ['c-hom', 'homeless (waited, then granted)'], ['f', 'free']],
   XQ: [['c-mem', 'read'], ['c-wb', 'L2 eviction'], ['f', 'free']],
 };
 const LEGFOR = {ROB: 'core', RS: 'core', LB: 'core', SB: 'core', LFB: 'LFB', XQ: 'XQ'};
 function cellClass(name, r) {
   if (['ROB', 'RS'].includes(name)) return 'c-' + r.state;
   if (['LB', 'SB'].includes(name)) return r.retired ? 'c-x' : 'c-' + r.uop;
-  if (name === 'LFB') return r.kind === 'free' ? 'f' : (r.kind === 'pft1' || r.kind === 'pft2') ? 'c-t1' : r.path === 'overflow' ? 'c-hom' : 'c-acc';
+  // by path only: any request (load, prefetcht0/t1/t2) that took a free FB at its miss is direct; one that went
+  // homeless first (no free FB) and was granted this FB later is homeless. The request type is in the tooltip.
+  if (name === 'LFB') return r.kind === 'free' ? 'f' : r.path === 'overflow' ? 'c-hom' : 'c-acc';
   if (name === 'XQ') return r.kind === 'wb' ? 'c-wb' : 'c-mem';
   if (name === 'IDQ') return 'c-acc';
   return 'c-hom';
 }
 function cellTip(name, r) {
   if (name === 'LFB') return r.kind === 'free' ? `FB ${r.fb}: free` + (r.tagged ? `, ${r.tagged} homeless tagged` : '') :
-    `FB ${r.fb}: ${r.kind} ${r.addr} (${r.path}, ${r.level}), age ${r.age}, data ${r.l1Data || '-'}` + (r.tagged ? `, ${r.tagged} tagged` : '') + `\n${r.by}`;
+    `FB ${r.fb}: ${r.kind} ${r.addr} (${r.path === 'overflow' ? 'homeless' : r.path}, ${r.level}), age ${r.age}, data ${r.l1Data || '-'}` + (r.tagged ? `, ${r.tagged} tagged` : '') + `\n${r.by}`;
   if (r.seq !== undefined && r.asm) return `#${r.seq} r${r.round}  ${r.asm}\n${r.state || r.uop || ''} ${r.why || ''} ${r.addr || ''}`;
   return [r.kind, r.addr, r.level, r.by, r.freeAt ? 'frees ' + r.freeAt : ''].filter(Boolean).join('  ');
 }
