@@ -1,0 +1,26 @@
+{
+ "config": "XMAX_hbm",
+ "registers": {
+  "rdi": "buf",
+  "rsi": 16384,
+  "rcx": 0,
+  "r8": 0,
+  "r9": 0
+ },
+ "memory": {
+  "buf": {
+   "size": "16K",
+   "warm": true,
+   "init": [
+    {
+     "kind": "file",
+     "path": "bytes_p0.3.bin",
+     "offset": 0
+    }
+   ]
+  }
+ },
+ "run": {
+  "loopHead": 0
+ }
+}

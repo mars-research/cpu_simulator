@@ -22,6 +22,7 @@ from uiCA import (getInstructions, adjustLatenciesAndAddMergeUops, computeUopPro
 from microArchConfigs import MicroArchConfigs
 import memsys
 import execstate
+import branchpred
 
 REGS = execstate.SNAP_REGS
 DEFAULT_STATE = {
@@ -55,7 +56,7 @@ def portSlot(u):
 class Sim:
    """runSimulation's loop (uiCA.py), one cycle per step(), with the state kept for display."""
 
-   def __init__(self, objFile, state, arch='EMR', smt=False, stateDir='.'):
+   def __init__(self, objFile, state, arch='EMR', smt=False, stateDir='.', branchPredictor=None, mispredictPenalty=None):
       cfg = MicroArchConfigs[arch]
       if smt:
          cfg = copy.deepcopy(cfg)
@@ -87,8 +88,13 @@ class Sim:
       self.rb = ReorderBuffer(self.retireQueue, cfg, self.lsq)
       self.sched = Scheduler(cfg, self.mem)
       self.perfEvents = {}
+      bp = branchPredictor or state.get('branchPredictor', 'none')
+      predictor = branchpred.Predictor(bp) if bp != 'none' else None
+      if mispredictPenalty is None:
+         mispredictPenalty = state.get('mispredictPenalty', cfg.mispredictPenalty)
       self.fe = FrontEnd(self.instructions, self.rb, self.sched, cfg, not self.instructions[-1].isBranchInstr, 0,
-                         'diff', self.perfEvents, False, self.execution)
+                         'diff', self.perfEvents, False, self.execution, predictor, mispredictPenalty or 0)
+      self.nMispLogged = 0
       self.fe.renamer.memSys = self.mem
       if self.lsq is not None:
          self.lsq.concreteStoreDict = self.fe.renamer.concreteStoreDict
@@ -144,6 +150,16 @@ class Sim:
       for instrI in self.retiredThisCycle:
          self.nRetired += 1 + (1 if instrI.instr.macroFusedWithNextInstr else 0)
          self.roundStart.setdefault(instrI.rnd, clock)
+      if self.fe.mispredBranch is not None and getattr(self.fe.mispredBranch, '_logged', None) is None:
+         self.fe.mispredBranch._logged = True
+         b = self.fe.mispredBranch.getUnfusedUops()[0].instrI
+         self.log.append((clock, 'MISPREDICT branch +0x{:x} (instr #{}, {}): front end stalls until it executes + {}'.format(
+            b.address, self.seq(b), 'taken' if getattr(b, 'taken', False) else 'not taken', self.fe.mispredictPenalty)))
+      while self.nMispLogged < len(self.fe.mispredEvents):
+         b, inIDQ, ex, resume = self.fe.mispredEvents[self.nMispLogged]
+         self.nMispLogged += 1
+         self.log.append((clock, 'resolve  branch +0x{:x}: entered IDQ @{}, executed @{} (wait {}), delivery resumes @{}'.format(
+            b.address, inIDQ, ex, ex - inIDQ, resume)))
       for r in self.mem.reqs[nReqBefore:]:
          self.log.append((clock, 'miss  {} line {} -> {} ({})'.format(r.kind, self.fmtLine(r.line), r.level, r.path)))
       if self.retiredThisCycle:
@@ -664,6 +680,8 @@ def main():
    p.add_argument('--dump', type=int, metavar='N', help='print the screen after N cycles and exit (no UI)')
    p.add_argument('--tui', action='store_true', help='terminal (curses) view instead of the web view')
    p.add_argument('--web', action='store_true', help='web view (the default; kept for old commands)')
+   p.add_argument('--branchPredictor', help='none (default), bimodal, gshare, tage: model branch mispredictions')
+   p.add_argument('--mispredictPenalty', type=int, help='cycles from the branch executing to correct-path uops (default: uArch)')
    p.add_argument('--port', type=int, default=8765, help='web view: port (default 8765)')
    p.add_argument('--open', action='store_true', help='web view: also open it in the default browser')
    a = p.parse_args()
@@ -674,13 +692,14 @@ def main():
    if a.rounds:
       state.setdefault('run', {})['maxRounds'] = a.rounds
    obj = assemble(a.kernel)
-   sim = Sim(obj, copy.deepcopy(state), a.arch, a.smt, sdir)
+   sim = Sim(obj, copy.deepcopy(state), a.arch, a.smt, sdir, a.branchPredictor, a.mispredictPenalty)
    if not a.tui and a.dump is None:
       import webui
       if a.open:
          import webbrowser
          threading.Timer(1.0, webbrowser.open, ['http://127.0.0.1:{}/'.format(a.port)]).start()
-      webui.serve(sim, a.port, factory=lambda: Sim(obj, copy.deepcopy(state), a.arch, a.smt, sdir))
+      webui.serve(sim, a.port, factory=lambda: Sim(obj, copy.deepcopy(state), a.arch, a.smt, sdir,
+                                                     a.branchPredictor, a.mispredictPenalty))
       return
    view = View(sim)
    if a.dump is not None:

@@ -25,6 +25,7 @@ from x64_lib import *
 import json
 import copy
 import memsys
+import branchpred
 execstate = None # imported on demand (-state needs unicorn)
 
 class UopProperties:
@@ -402,8 +403,16 @@ class Renamer:
 
 class FrontEnd:
    def __init__(self, instructions: List[Instr], reorderBuffer, scheduler, uArchConfig: MicroArchConfig,
-                unroll, alignmentOffset, initPolicy, perfEvents, simpleFrontEnd=False, execution=None):
+                unroll, alignmentOffset, initPolicy, perfEvents, simpleFrontEnd=False, execution=None,
+                predictor=None, mispredictPenalty=0):
       self.IDQ = deque()
+      # branch misprediction (see branchpred.py): the IDQ gets nothing younger than mispredBranch until its branch
+      # uop has executed + mispredictPenalty; uops the front end produced meanwhile wait in heldUops
+      self.mispredictPenalty = mispredictPenalty
+      self.mispredBranch = None   # LaminatedUop of the unresolved mispredicted branch
+      self.mispredResume = None   # cycle from which delivery resumes, once known
+      self.heldUops = deque()
+      self.mispredEvents = []     # (branch instrI, entered IDQ, executed, resumed)
       self.execution = execution # execstate.Execution (-state) or None
       self.done = False # -state: the program has ended, no more instructions to fetch
       self.renamer = Renamer(self.IDQ, reorderBuffer, uArchConfig, initPolicy)
@@ -435,7 +444,7 @@ class FrontEnd:
          self.uopSource = 'MITE'
 
       if execution is not None:
-         traceRounds = TraceRoundGenerator(instructions, execution, self.alignmentOffset)
+         traceRounds = TraceRoundGenerator(instructions, execution, self.alignmentOffset, predictor)
       if unroll or simpleFrontEnd:
          if execution is not None:
             self.cacheBlockGenerator = (cb for rnd in traceRounds for cb in rnd)
@@ -526,6 +535,23 @@ class FrontEnd:
       if len(self.instructionQueue) + self.uArchConfig.preDecodeWidth > self.uArchConfig.IQWidth:
          self.perfEvents.setdefault(clock, {})['IQFull'] = 1
 
+      if self.mispredBranch is not None:
+         if self.mispredResume is None:
+            ex = [u.executed for f in self.mispredBranch.getFusedUops() for u in f.getUnfusedUops()]
+            if all(e is not None for e in ex):
+               self.mispredResume = max(ex) + self.mispredictPenalty
+               self.mispredEvents.append((self.mispredBranch.getFusedUops()[0].getUnfusedUops()[0].instrI,
+                                          self.mispredBranch.addedToIDQ, max(ex), self.mispredResume))
+         if self.mispredResume is None or clock < self.mispredResume:
+            self.perfEvents.setdefault(clock, {})['MispStall'] = 1
+            return
+         self.mispredBranch = self.mispredResume = None
+         # the redirected fetch first refills the IDQ with what the front end already produced
+         while self.heldUops and self.mispredBranch is None:
+            self.deliverUop(clock, self.heldUops.popleft())
+         if self.mispredBranch is not None:
+            return
+
       if len(self.IDQ) + self.uArchConfig.DSBWidth > self.uArchConfig.IDQWidth:
          self.perfEvents.setdefault(clock, {})['IDQFull'] = 1
          return
@@ -584,9 +610,18 @@ class FrontEnd:
                   self.uopSource = 'MITE'
 
          for lamUop in newUops:
-            self.addStackSyncUop(clock, lamUop.getUnfusedUops()[0])
-            self.IDQ.append(lamUop)
-            lamUop.addedToIDQ = clock
+            if self.mispredBranch is not None:
+               self.heldUops.append(lamUop)
+            else:
+               self.deliverUop(clock, lamUop)
+
+   def deliverUop(self, clock, lamUop):
+      self.addStackSyncUop(clock, lamUop.getUnfusedUops()[0])
+      self.IDQ.append(lamUop)
+      lamUop.addedToIDQ = clock
+      instrI = lamUop.getUnfusedUops()[0].instrI
+      if getattr(instrI, 'mispredicted', False) and lamUop is instrI.uops[-1]:
+         self.mispredBranch = lamUop
 
    def findCacheableAddresses(self, cacheBlocksForFirstRound):
       for cacheBlock in cacheBlocksForFirstRound:
@@ -1587,7 +1622,7 @@ def CacheBlocksForNextRoundGenerator(instructions, alignmentOffset):
 # Every instance gets memAddrs (concrete addresses of its memory operands), fetchNext (address of the next instruction
 # fetched; for the first instruction of a macro-fused pair, the one after the pair) and taken (it, or its fused
 # branch, redirected fetch).
-def TraceRoundGenerator(instructions, execution, alignmentOffset):
+def TraceRoundGenerator(instructions, execution, alignmentOffset, predictor=None):
    offsets = execution.offsets
    for rnd, records in enumerate(execution.rounds()):
       instances = []
@@ -1599,10 +1634,13 @@ def TraceRoundGenerator(instructions, execution, alignmentOffset):
          instrI.regsBefore = rec[3] if len(rec) > 3 else None   # run_emulator: registers before this instruction
          instrI.fetchNext = alignmentOffset + nextOff
          instrI.taken = (nextOff != offsets[idx] + len(instr.opcode) // 2)
+         instrI.mispredicted = (predictor is not None and branchpred.isConditional(instr)
+                                and predictor.step(instrI.address, instrI.taken))
          instances.append(instrI)
       for a, b in zip(instances, instances[1:]):
          if a.instr.macroFusedWithNextInstr and b.instr.macroFusedWithPrevInstr:
             a.fetchNext, a.taken = b.fetchNext, b.taken
+            a.mispredicted = b.mispredicted   # the fused uop (in a) carries the branch
       cacheBlocks, cur = [], []
       for instrI in instances:
          cur.append(instrI)
@@ -2146,7 +2184,7 @@ def getURL(instrStr):
 # Returns the throughput
 def runSimulation(disas, uArchConfig: MicroArchConfig, alignmentOffset, initPolicy, noMicroFusion, noMacroFusion, simpleFrontEnd, minIterations, minCycles,
                   printDetails=False, traceFile=None, graphFile=None, depGraphFile=None, jsonFile=None, memJsonFile=None,
-                  state=None, stateDir='.', maxCycles=None):
+                  state=None, stateDir='.', maxCycles=None, branchPredictor=None, mispredictPenalty=None):
    instructions = getInstructions(disas, uArchConfig, importlib.import_module('instrData.'+uArchConfig.name+'_data'),
                                   alignmentOffset, noMicroFusion, noMacroFusion)
    if not instructions:
@@ -2176,7 +2214,15 @@ def runSimulation(disas, uArchConfig: MicroArchConfig, alignmentOffset, initPoli
 
    perfEvents: Dict[int, Dict[str, int]] = {}
    unroll = (not instructions[-1].isBranchInstr)
-   frontEnd = FrontEnd(instructions, rb, scheduler, uArchConfig, unroll, alignmentOffset, initPolicy, perfEvents, simpleFrontEnd, execution)
+   predictor = None
+   if execution is not None:
+      bp = branchPredictor or state.get('branchPredictor', 'none')
+      if bp != 'none':
+         predictor = branchpred.Predictor(bp)
+      if mispredictPenalty is None:
+         mispredictPenalty = state.get('mispredictPenalty', uArchConfig.mispredictPenalty)
+   frontEnd = FrontEnd(instructions, rb, scheduler, uArchConfig, unroll, alignmentOffset, initPolicy, perfEvents, simpleFrontEnd, execution,
+                       predictor, mispredictPenalty or 0)
    frontEnd.renamer.memSys = memSys
    if lsq is not None:
       lsq.concreteStoreDict = frontEnd.renamer.concreteStoreDict
@@ -2207,7 +2253,7 @@ def runSimulation(disas, uArchConfig: MicroArchConfig, alignmentOffset, initPoli
          # the program has ended and everything it issued has retired
          # (instances the front end generated but never issued, e.g. long nop runs decoded past the program end,
          # are ignored once the IDQ is empty)
-         if frontEnd.done and not frontEnd.IDQ and allRetired(frontEnd.allGeneratedInstrInstances):
+         if frontEnd.done and not frontEnd.IDQ and not frontEnd.heldUops and allRetired(frontEnd.allGeneratedInstrInstances):
             break
          if maxCycles is not None and clock >= maxCycles:
             print('stopped after {} cycles (-maxCycles); the program had not finished'.format(clock))
@@ -2375,6 +2421,17 @@ def reportExecution(execution, instructions, frontEnd, memSys, perfEvents, round
       for evt in ('LBFull', 'SBFull', 'RBFull', 'RSFull'):
          n = sum(1 for c, e in perfEvents.items() if t0 <= c <= t1 and evt in e)
          summary['avg'][evt + '_frac'] = n / max(1, t1 - t0)
+   ev = frontEnd.mispredEvents
+   inWin = [e for e in ev if winFirst <= e[0].rnd <= last]
+   summary['mispredict'] = {
+      'penalty': frontEnd.mispredictPenalty, 'total': len(ev), 'window': len(inWin),
+      'per_round': len(inWin) / max(1, last - winFirst + 1),
+      # IDQ entry of the branch -> its execution (resolution wait), and execution -> delivery resumes
+      'avg_resolve_wait': sum(e[2] - e[1] for e in inWin) / max(1, len(inWin)),
+      'stall_cycles_per_round': sum(1 for c, e in perfEvents.items() if 'MispStall' in e
+                                    and (roundRetired[winFirst - 1] if winFirst else 0) <= c <= roundRetired[last]) / max(1, last - winFirst + 1),
+      'by_offset': dict(Counter('+0x{:x}'.format(e[0].address) for e in inWin).most_common()),
+   }
    summary['execution'] = {
       'rounds': nRounds, 'instructions': nInstrs, 'cycles': totalCycles, 'window_rounds': [winFirst, last],
       'instructions_per_round': nInstrs / nRounds,
@@ -2396,6 +2453,11 @@ def reportExecution(execution, instructions, frontEnd, memSys, perfEvents, round
          nRounds, nInstrs, nInstrs / nRounds, totalCycles))
       print('Throughput (in cycles per round, rounds {}..{}): {:.2f}'.format(winFirst, last, TP))
       print('')
+      m = summary['mispredict']
+      if m['total']:
+         print('Mispredicts: {:.4f} per round (penalty {}, resolve wait {:.1f} cycles, front-end stall {:.2f} cycles per round)'.format(
+            m['per_round'], m['penalty'], m['avg_resolve_wait'], m['stall_cycles_per_round']))
+         print('')
       if branchStats:
          print('Branches:')
          for instr, (n, t) in branchStats.items():
@@ -2405,6 +2467,9 @@ def reportExecution(execution, instructions, frontEnd, memSys, perfEvents, round
       for k, v in sorted(summary['per_iter'].items()):
          print('  {:24s} {:8.3f} per round'.format(k, v))
       for k, v in sorted(summary['avg'].items()):
+         if isinstance(v, (list, tuple)):
+            print('  {:24s} {}'.format(k, ' '.join('{:.2f}'.format(x) for x in v)))
+            continue
          print('  {:24s} {:8.2f} {}'.format(k, v, 'of cycles' if k.endswith('_frac') else 'cycles (average)'))
       print('')
       changed = [r.lower() for r in state.get('registers', {})] + [r for r, v in summary['execution']['final_registers'].items() if v]
@@ -2448,6 +2513,10 @@ def main():
    parser.add_argument('-smt', help='Both hyperthreads of the core active (sibling not halted): the ROB, load buffer, store buffer '
                        'and IDQ are statically split in half (Golden Cove; Chips and Cheese SMT table; measured on Xeon Max: '
                        'PEBS window in lines doubles with the sibling offline, data/xmax_logs/smtoff_*)', action='store_true')
+   parser.add_argument('-branchPredictor', help='With -state: branch predictor that decides which conditional branch executions '
+                       'mispredict: none (default; or the state\'s "branchPredictor"), bimodal, gshare, tage', default=None)
+   parser.add_argument('-mispredictPenalty', help='With -state: cycles from the mispredicted branch executing until the front end '
+                       'delivers correct-path uops again (default: the state\'s "mispredictPenalty", else the uArch value)', type=int, default=None)
    parser.add_argument('-maxCycles', help='With -state: stop the simulation after this many cycles', type=int, default=None)
    parser.add_argument('-json', help='JSON output', nargs='?', const='result.json')
    parser.add_argument('-depGraph', help='Output the dependency graph; the format is determined by the filename extension', nargs='?', const='dep.svg')
@@ -2525,7 +2594,8 @@ def main():
    else:
       TP = runSimulation(disas, uArchConfig, int(args.alignmentOffset), args.initPolicy, args.noMicroFusion, args.noMacroFusion, args.simpleFrontEnd,
                          args.minIterations, args.minCycles, not args.TPonly, args.trace, args.graph, args.depGraph, args.json, args.memJson,
-                         state, os.path.dirname(os.path.abspath(args.state)) if args.state else '.', args.maxCycles)
+                         state, os.path.dirname(os.path.abspath(args.state)) if args.state else '.', args.maxCycles,
+                         args.branchPredictor, args.mispredictPenalty)
       if args.TPonly:
          print('{:.2f}'.format(TP))
 

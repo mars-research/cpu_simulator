@@ -38,6 +38,7 @@ class MicroArchConfig:
       self.LSDEnabled = LSDEnabled
       self.renameExecWidth = renameExecWidth # max. instructions executed at rename per cycle (None: no limit)
       self.DSBTakenBranchEndsCycle = DSBTakenBranchEndsCycle # the DSB delivers nothing after a taken branch in the same cycle
+      self.mispredictPenalty = 0 # -state with a branch predictor: branch executed -> correct-path uops delivered again (cycles)
       self.LSDUnrolling = LSDUnrolling
       self.fastPointerChasing = fastPointerChasing
       self.slow256BitMemAcc = slow256BitMemAcc # 256-bit memory load/store uops block the load/store units twice
@@ -225,3 +226,4 @@ MicroArchConfigs['CLX_SimplePorts_noMoveElim'] = copy.deepcopy(MicroArchConfigs[
 MicroArchConfigs['CLX_SimplePorts_noMoveElim'].simplePortAssignment = True
 MicroArchConfigs['CLX_SimplePorts_noMoveElim'].moveEliminationGPRSlots = 0
 MicroArchConfigs['CLX_SimplePorts_noMoveElim'].moveEliminationSIMDSlots = 0
+MicroArchConfigs['EMR'].mispredictPenalty = 13 # branch executed -> IDQ refilled; calibrated on data/mispredict (25.4 cycles per mispredict)

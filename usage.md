@@ -21,6 +21,7 @@ uiCA (uops.info Code Analyzer) extended with an execution-driven memory model, c
     echo ".intel_syntax noprefix; l: add rax, rbx; add rbx, rax; dec r15; jnz l" > build/t.s
     as build/t.s -o build/t.o
     .venv/bin/python src/uiCA.py build/t.o -arch EMR          # -arch SKL, ICL, ... or all; -TPonly; -trace out.html
+    .venv/bin/python src/uiCA.py k.o -arch EMR -state s.json -branchPredictor tage   # branch mispredictions (-state only; see src/branchpred.py, data/mispredict)
 
 With the memory model: `-state <state.json>` (initial registers and memory; format in the `src/execstate.py`
 docstring; example `test/exec_probe.json`), `-memJson <out.json>` (memory-model statistics), `-smt` (sibling
